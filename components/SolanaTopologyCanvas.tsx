@@ -1,9 +1,9 @@
 "use client";
 
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { Canvas, useFrame, useThree, type ThreeEvent } from "@react-three/fiber";
-import { OrbitControls } from "@react-three/drei";
+import { OrbitControls, PerspectiveCamera } from "@react-three/drei";
 import type { ScoredSolanaPool } from "@/lib/coingecko/schema";
 import { computePoolTopologyLayout, type PoolTopologyNode } from "@/lib/coingecko/topology";
 
@@ -372,11 +372,18 @@ export function SolanaTopologyCanvas({
   cameraPreset: CameraPreset;
 }) {
   const nodes = useMemo(() => computePoolTopologyLayout(pools), [pools]);
+  const [isMobile, setIsMobile] = useState(false);
+
+  useEffect(() => {
+    const updateSize = () => setIsMobile(window.innerWidth < 640);
+    updateSize();
+    window.addEventListener("resize", updateSize);
+    return () => window.removeEventListener("resize", updateSize);
+  }, []);
 
   return (
     <Canvas
       dpr={[1, 2]}
-      camera={{ position: CAMERA_PRESETS.orbit.pos, fov: 46, near: 0.1, far: 120 }}
       gl={{
         antialias: true,
         powerPreference: "high-performance",
@@ -385,6 +392,13 @@ export function SolanaTopologyCanvas({
       }}
       className="h-full w-full"
     >
+      <PerspectiveCamera
+        makeDefault
+        position={CAMERA_PRESETS.orbit.pos}
+        fov={isMobile ? 58 : 46}
+        near={0.1}
+        far={120}
+      />
       <TopologyScene
         nodes={nodes}
         selectedPoolId={selectedPoolId}

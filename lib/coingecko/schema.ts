@@ -185,7 +185,7 @@ export function scoreSolanaPool(
   const survivalScore = Math.round(clamp(liqScore + velocityScore + fdvScore + flowPenalty + ageBonus, 0, 100));
 
   const riskBand: RiskBand =
-    survivalScore >= 68 && !fdvDangerFlag
+    survivalScore >= 68 && (!fdvDangerFlag || liquidityUsd >= 250_000)
       ? "healthy"
       : survivalScore >= 42
         ? "watch"

@@ -1,36 +1,46 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Solana Long-Tail Liquidity & Survival Topology
 
-## Getting Started
+An interactive 60 FPS 3D spatial intelligence dashboard built for the **CoinGecko x Superteam "Long Tail" Hackathon** (*Analytics, Data & Media* track). It transforms raw Solana onchain DEX pool telemetry into an immediate visual risk & liquidity topology.
 
-First, run the development server:
+## How Coingecko API is used
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
+- **Server-Side Proxy Only:** All requests to CoinGecko's Onchain API (`/api/v3/onchain/networks/solana/pools` and `/trending_pools`) execute strictly inside the Next.js Route Handler at `app/api/solana/pools/route.ts`.
+- **Zero Client Key Exposure:** `COINGECKO_API_KEY` is read exclusively from server environment variables (`process.env.COINGECKO_API_KEY`, never `NEXT_PUBLIC_*`) and sent via `x-cg-pro-api-key`.
+- **60s Server Cache & Strict Zod Validation:** Responses are cached for 60 seconds and parsed through a strict Zod schema (`lib/coingecko/schema.ts`) before scoring and delivery to the 3D client.
+- **Attribution:** Every view includes the visible attribution link: *Powered by Coingecko API | On-chain data provided by GeckoTerminal*.
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## How Solana is used
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+- **Solana Onchain Pool Telemetry:** Pulls live Solana (`network: solana`) DEX pool reserves, 24h volume, FDV, pool creation age, and 24h buy/sell transaction counts across Orca, Raydium, Meteora, and PumpSwap.
+- **3D Survival & Risk Scoring:**
+  - **Elevation (Y-axis):** Log-scaled Liquidity Depth (`reserve_in_usd`).
+  - **Radial Ring:** Survival Score (`0–100`), placing healthy deep-liquidity pools in the inner core and thin/rug-risk pools on the outer perimeter.
+  - **Emissive Pulse & Orbital Halo Speed:** 24h Volume-to-Liquidity turnover velocity.
+  - **Insight Drawer:** Clicking any 3D pool node reveals Volume/Liquidity velocity, 24h Buy/Sell order-flow imbalance, FDV-to-Liquidity overhang danger flag, and an automated 1-sentence thesis.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Local Setup
 
-## Learn More
+1. Install dependencies:
+   ```bash
+   npm install
+   ```
+2. Copy `.env.example` to `.env.local` and add your CoinGecko Analyst API key:
+   ```bash
+   cp .env.example .env.local
+   # Set COINGECKO_API_KEY=... in .env.local (never commit .env.local)
+   ```
+3. Run tests, lint, and production build:
+   ```bash
+   npm test
+   npm run lint
+   npm run build
+   ```
+4. Start locally:
+   ```bash
+   npm run dev
+   ```
 
-To learn more about Next.js, take a look at the following resources:
+## Screenshots
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+- **Desktop (`1280x800`):** `docs/screenshots/desktop-1280x800.png`
+- **Mobile (`390x844`):** `docs/screenshots/mobile-390x844.png`
