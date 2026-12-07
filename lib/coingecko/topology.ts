@@ -10,9 +10,9 @@ export interface PoolTopologyNode {
 }
 
 export const RISK_BAND_COLORS: Record<RiskBand, string> = {
-  healthy: "#2dd4a8",
-  watch: "#e5a93b",
-  rug_risk: "#d9534f",
+  healthy: "#38E8B0",
+  watch: "#FF9F1C",
+  rug_risk: "#FF3B5C",
 };
 
 /**

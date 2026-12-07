@@ -1,22 +1,22 @@
 # Solana Long-Tail Liquidity & Survival Topology
 
-An interactive 60 FPS 3D spatial intelligence dashboard built for the **CoinGecko x Superteam "Long Tail" Hackathon** (*Analytics, Data & Media* track). It transforms raw Solana onchain DEX pool telemetry into an immediate visual risk & liquidity topology.
+An interactive 60 FPS 3D cartographic bathymetry & microstructure terminal built for the **CoinGecko x Superteam "Long Tail" Hackathon** (*Analytics, Data & Media* track). It turns raw Solana onchain DEX pool telemetry into bot-wash detection, stealth-dump divergence alerts, and live market regime intelligence.
 
 ## How Coingecko API is used
 
-- **Server-Side Proxy Only:** All requests to CoinGecko's Onchain API (`/api/v3/onchain/networks/solana/pools` and `/trending_pools`) execute strictly inside the Next.js Route Handler at `app/api/solana/pools/route.ts`.
+- **Server-Side Proxy Only:** All requests to CoinGecko's Onchain API (`/onchain/networks/solana/pools`, `/trending_pools`, `/onchain/pools/megafilter`, and `/onchain/networks/solana/pools/{address}/ohlcv/hour`) execute strictly inside Next.js Route Handlers (`app/api/solana/pools/route.ts` and `app/api/solana/pools/[address]/ohlcv/route.ts`).
 - **Zero Client Key Exposure:** `COINGECKO_API_KEY` is read exclusively from server environment variables (`process.env.COINGECKO_API_KEY`, never `NEXT_PUBLIC_*`) and sent via `x-cg-pro-api-key`.
-- **60s Server Cache & Strict Zod Validation:** Responses are cached for 60 seconds and parsed through a strict Zod schema (`lib/coingecko/schema.ts`) before scoring and delivery to the 3D client.
-- **Attribution:** Every view includes the visible attribution link: *Powered by Coingecko API | On-chain data provided by GeckoTerminal*.
+- **60s Server Cache & Strict Zod Validation:** Live responses return `Cache-Control: public, s-maxage=60, stale-while-revalidate=120` and `X-Data-Source: live`; fallback fixtures return `Cache-Control: no-store`.
+- **Attribution:** Every view includes the CoinGecko & GeckoTerminal attribution lockup with UTM referral links.
 
 ## How Solana is used
 
-- **Solana Onchain Pool Telemetry:** Pulls live Solana (`network: solana`) DEX pool reserves, 24h volume, FDV, pool creation age, and 24h buy/sell transaction counts across Orca, Raydium, Meteora, and PumpSwap.
-- **3D Survival & Risk Scoring:**
-  - **Elevation (Y-axis):** Log-scaled Liquidity Depth (`reserve_in_usd`).
-  - **Radial Ring:** Survival Score (`0–100`), placing healthy deep-liquidity pools in the inner core and thin/rug-risk pools on the outer perimeter.
-  - **Emissive Pulse & Orbital Halo Speed:** 24h Volume-to-Liquidity turnover velocity.
-  - **Insight Drawer:** Clicking any 3D pool node reveals Volume/Liquidity velocity, 24h Buy/Sell order-flow imbalance, FDV-to-Liquidity overhang danger flag, and an automated 1-sentence thesis.
+- **Microstructure Quant Engine (`lib/coingecko/schema.ts`):**
+  - **Bot-Wash Inflation Index:** Computes `avgClipUsd` and `buysPerWallet` to classify `BOT_INFLATED`, `MIXED_MEV`, or `ORGANIC` flow.
+  - **Stealth-Dump Detector:** Flags `STEALTH_DISTRIBUTION` when `buySellImbalance > +0.15` while `priceChange24hPct < -15%`, hard-capping `survivalScore <= 35` and `riskBand = "rug_risk"`.
+  - **Momentum Decay:** Compares 1h annualized volume pace against 24h volume (`ACCELERATING`, `SUSTAINED`, `COOLING`, `EXHAUSTED`).
+  - **Market Regime Aggregator (`lib/coingecko/regime.ts`):** Synthesizes % green, median 24h return, bot-inflated share, stealth-trap count, and dominant DEX share into a live Market Regime Strip.
+- **Cartographic Bathymetry 3D (`components/SolanaTopologyCanvas.tsx`):** Custom GLSL `ShaderMaterial` terrain with `fwidth()` anti-aliased iso-contours, grounded monolithic liquidity pylons, fixed-capacity `InstancedMesh` (`maxCount = 50`), keyboard navigation (`J`/`K`, `1`/`2`/`3`, `Esc`), and WebGL `ErrorBoundary` 2D fallback.
 
 ## Local Setup
 
@@ -42,5 +42,8 @@ An interactive 60 FPS 3D spatial intelligence dashboard built for the **CoinGeck
 
 ## Screenshots
 
-- **Desktop (`1280x800`):** `docs/screenshots/desktop-1280x800.png`
-- **Mobile (`390x844`):** `docs/screenshots/mobile-390x844.png`
+### Desktop (`1280x800`)
+![Desktop](docs/screenshots/desktop-1280x800.png)
+
+### Mobile (`390x844`)
+![Mobile](docs/screenshots/mobile-390x844.png)

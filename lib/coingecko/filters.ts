@@ -5,6 +5,7 @@ export type MinLiquidityFilter = 0 | 10_000 | 50_000 | 250_000;
 
 export interface PoolFilterState {
   riskBand: "all" | RiskBand;
+  stealthTrapsOnly: boolean;
   age: AgeFilter;
   minLiquidity: MinLiquidityFilter;
   dex: string;
@@ -12,6 +13,7 @@ export interface PoolFilterState {
 
 export const DEFAULT_POOL_FILTERS: PoolFilterState = {
   riskBand: "all",
+  stealthTrapsOnly: false,
   age: "all",
   minLiquidity: 0,
   dex: "all",
@@ -22,6 +24,9 @@ export function filterSolanaPools(
   filters: PoolFilterState
 ): ScoredSolanaPool[] {
   return pools.filter((pool) => {
+    if (filters.stealthTrapsOnly && pool.divergenceSignal !== "STEALTH_DISTRIBUTION") {
+      return false;
+    }
     if (filters.riskBand !== "all" && pool.riskBand !== filters.riskBand) {
       return false;
     }
