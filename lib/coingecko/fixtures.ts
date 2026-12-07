@@ -12,9 +12,11 @@ export const SOLANA_POOLS_FIXTURE: CoinGeckoOnchainPoolsInput = {
         base_token_price_usd: "184.42",
         fdv_usd: "108500000000",
         reserve_in_usd: "18450000",
-        volume_usd: { h24: "42100000" },
+        volume_usd: { h24: "42100000", h6: "11200000", h1: "2150000" },
         price_change_percentage: { h24: "3.45" },
-        transactions: { h24: { buys: 48120, sells: 45910 } },
+        transactions: {
+          h24: { buys: 48120, sells: 45910, buyers: 18200, sellers: 17100 },
+        },
       },
       relationships: {
         dex: { data: { id: "orca", type: "dex" } },
@@ -30,9 +32,11 @@ export const SOLANA_POOLS_FIXTURE: CoinGeckoOnchainPoolsInput = {
         base_token_price_usd: "1.18",
         fdv_usd: "11800000000",
         reserve_in_usd: "3420000",
-        volume_usd: { h24: "5890000" },
+        volume_usd: { h24: "5890000", h6: "1520000", h1: "310000" },
         price_change_percentage: { h24: "6.12" },
-        transactions: { h24: { buys: 14200, sells: 11850 } },
+        transactions: {
+          h24: { buys: 14200, sells: 11850, buyers: 5400, sellers: 4600 },
+        },
       },
       relationships: {
         dex: { data: { id: "raydium", type: "dex" } },
@@ -48,9 +52,11 @@ export const SOLANA_POOLS_FIXTURE: CoinGeckoOnchainPoolsInput = {
         base_token_price_usd: "1.46",
         fdv_usd: "1460000000",
         reserve_in_usd: "920000",
-        volume_usd: { h24: "1640000" },
+        volume_usd: { h24: "1640000", h6: "410000", h1: "95000" },
         price_change_percentage: { h24: "4.8" },
-        transactions: { h24: { buys: 4210, sells: 3890 } },
+        transactions: {
+          h24: { buys: 4210, sells: 3890, buyers: 1950, sellers: 1810 },
+        },
       },
       relationships: {
         dex: { data: { id: "meteora", type: "dex" } },
@@ -60,18 +66,20 @@ export const SOLANA_POOLS_FIXTURE: CoinGeckoOnchainPoolsInput = {
       id: "solana_3nMFwZXwY1s1M5s8vYAHqd4wGs4iSxXE4LRoUMMYqEgF",
       type: "pool",
       attributes: {
-        name: "KMNO / SOL",
+        name: "QI / SOL",
         address: "3nMFwZXwY1s1M5s8vYAHqd4wGs4iSxXE4LRoUMMYqEgF",
-        pool_created_at: "2024-04-30T14:20:00Z",
-        base_token_price_usd: "0.142",
-        fdv_usd: "1420000000",
-        reserve_in_usd: "410000",
-        volume_usd: { h24: "980000" },
-        price_change_percentage: { h24: "-2.15" },
-        transactions: { h24: { buys: 2110, sells: 2340 } },
+        pool_created_at: "2026-12-06T09:20:00Z",
+        base_token_price_usd: "0.00142",
+        fdv_usd: "1120000",
+        reserve_in_usd: "76161",
+        volume_usd: { h24: "799423", h6: "160000", h1: "9200" },
+        price_change_percentage: { h24: "-53.4" },
+        transactions: {
+          h24: { buys: 155000, sells: 86000, buyers: 9200, sellers: 8900 },
+        },
       },
       relationships: {
-        dex: { data: { id: "orca", type: "dex" } },
+        dex: { data: { id: "pumpswap", type: "dex" } },
       },
     },
     {
@@ -84,9 +92,11 @@ export const SOLANA_POOLS_FIXTURE: CoinGeckoOnchainPoolsInput = {
         base_token_price_usd: "0.0048",
         fdv_usd: "4800000",
         reserve_in_usd: "64000",
-        volume_usd: { h24: "810000" },
+        volume_usd: { h24: "810000", h6: "240000", h1: "68000" },
         price_change_percentage: { h24: "42.7" },
-        transactions: { h24: { buys: 3120, sells: 2790 } },
+        transactions: {
+          h24: { buys: 3120, sells: 4190, buyers: 1400, sellers: 1650 },
+        },
       },
       relationships: {
         dex: { data: { id: "meteora", type: "dex" } },
@@ -102,12 +112,14 @@ export const SOLANA_POOLS_FIXTURE: CoinGeckoOnchainPoolsInput = {
         base_token_price_usd: "0.00091",
         fdv_usd: "910000",
         reserve_in_usd: "8400",
-        volume_usd: { h24: "390000" },
+        volume_usd: { h24: "390000", h6: "70000", h1: "3200" },
         price_change_percentage: { h24: "-64.2" },
-        transactions: { h24: { buys: 420, sells: 1380 } },
+        transactions: {
+          h24: { buys: 420, sells: 1380, buyers: 180, sellers: 520 },
+        },
       },
       relationships: {
-        dex: { data: { id: "pump-swap", type: "dex" } },
+        dex: { data: { id: "pumpswap", type: "dex" } },
       },
     },
   ],
