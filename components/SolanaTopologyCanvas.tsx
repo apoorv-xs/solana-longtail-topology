@@ -449,7 +449,15 @@ function CameraRig({
   return null;
 }
 
-function RadarFloor({ selectedNode }: { selectedNode: PoolTopologyNode | null }) {
+function RadarFloor({
+  selectedNode,
+  spotlightActive,
+  isMobile,
+}: {
+  selectedNode: PoolTopologyNode | null;
+  spotlightActive: boolean;
+  isMobile: boolean;
+}) {
   const geo = useMemo(() => {
     const g = new THREE.PlaneGeometry(60, 60, 1, 1);
     g.rotateX(-Math.PI / 2);
@@ -481,6 +489,8 @@ function RadarFloor({ selectedNode }: { selectedNode: PoolTopologyNode | null })
 
   useEffect(() => () => geo.dispose(), [geo]);
 
+  const labelOpacity = spotlightActive ? 0.16 : isMobile ? 0.22 : 0.45;
+
   return (
     <group>
       <mesh geometry={geo} position={[0, 0, 0]}>
@@ -491,15 +501,18 @@ function RadarFloor({ selectedNode }: { selectedNode: PoolTopologyNode | null })
           uniforms={uniforms}
         />
       </mesh>
-      {/* Subtle sector & risk ring labels (HTML, 0 draw calls) */}
+      {/* Subtle sector labels pulled to r = 8.5 so all 4 sit inside 1280x800 orbit frustum */}
       {DEX_SECTORS.map((s) => (
         <Html
           key={s.id}
-          position={[Math.cos(s.centerAngle) * 13.8, 0.05, Math.sin(s.centerAngle) * 13.8]}
+          position={[Math.cos(s.centerAngle) * 8.5, 0.05, Math.sin(s.centerAngle) * 8.5]}
           center
           style={{ pointerEvents: "none" }}
         >
-          <span className="whitespace-nowrap font-mono text-[9px] tracking-widest text-[#8A94A6]/55 uppercase">
+          <span
+            style={{ opacity: labelOpacity }}
+            className="whitespace-nowrap font-mono text-[9px] tracking-widest text-[#8A94A6] uppercase transition-opacity duration-200"
+          >
             {s.label}
           </span>
         </Html>
@@ -906,135 +919,140 @@ function MonolithSwarm({
 }
 
 /**
- * Projects capped smart 3D callout pins (5 desktop / 3 mobile) with 2D AABB collision declutter.
+ * Projects capped smart 3D callout pins strictly from monolith world transform after
+ * controls.update() & stageGroup.updateWorldMatrix(true, false), writing directly to
+ * sibling DOM refs (no <Html fullscreen> offset bugs, default R3F render priority 0).
  */
-function ProjectedCalloutsOverlay({
-  nodes,
+function CalloutProjector({
+  priorityNodes,
   selectedPoolId,
+  spotlightActive,
   isDesktop,
-  onSelectPool,
+  stageGroupRef,
+  controlsRef,
+  onPinUpdate,
 }: {
-  nodes: PoolTopologyNode[];
+  priorityNodes: PoolTopologyNode[];
   selectedPoolId: string | null;
+  spotlightActive: boolean;
   isDesktop: boolean;
-  onSelectPool: (pool: ScoredSolanaPool) => void;
+  stageGroupRef: React.RefObject<THREE.Group | null>;
+  controlsRef: React.RefObject<OrbitControlsImpl | null>;
+  onPinUpdate: (
+    id: string,
+    opacity: string,
+    transform?: string,
+    showStem?: boolean
+  ) => void;
 }) {
-  const { camera, size } = useThree();
-  const maxPins = isDesktop ? 5 : 3;
-
-  const priorityNodes = useMemo(() => {
-    const picked: PoolTopologyNode[] = [];
-    const seen = new Set<string>();
-    const selected = nodes.find((n) => n.pool.id === selectedPoolId);
-    if (selected) {
-      picked.push(selected);
-      seen.add(selected.pool.id);
-    }
-    const traps = nodes.filter(
-      (n) => !seen.has(n.pool.id) && n.pool.divergenceSignal === "STEALTH_DISTRIBUTION"
-    );
-    for (const t of traps) {
-      if (picked.length >= maxPins) break;
-      picked.push(t);
-      seen.add(t.pool.id);
-    }
-    const remaining = [...nodes]
-      .filter((n) => !seen.has(n.pool.id))
-      .sort((a, b) => b.pool.liquidityUsd - a.pool.liquidityUsd);
-    for (const r of remaining) {
-      if (picked.length >= maxPins) break;
-      picked.push(r);
-      seen.add(r.pool.id);
-    }
-    return picked;
-  }, [nodes, selectedPoolId, maxPins]);
-
-  const pinRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const { camera, gl } = useThree();
   const projVec = useMemo(() => new THREE.Vector3(), []);
 
   useFrame(() => {
+    if (controlsRef.current) {
+      controlsRef.current.update();
+    }
+    if (stageGroupRef.current) {
+      stageGroupRef.current.updateWorldMatrix(true, false);
+    }
+    camera.updateMatrixWorld();
+
+    const rect = gl.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const padX = isDesktop ? 16 : 12;
+    const minY = isDesktop ? 64 : 96;
+    const maxY = isDesktop ? rect.height - 56 : rect.height - 156;
+
+    let cardRect: DOMRect | null = null;
+    if (isDesktop && typeof document !== "undefined") {
+      const drawerEl = document.querySelector('aside[aria-label="Pool Insight Drawer"]');
+      if (drawerEl) {
+        cardRect = drawerEl.getBoundingClientRect();
+      }
+    }
+
     const boxes: Array<{ x: number; y: number; w: number; h: number }> = [];
-    const boxW = 128;
-    const boxH = 26;
 
     for (let i = 0; i < priorityNodes.length; i++) {
-      const el = pinRefs.current[i];
-      if (!el) continue;
       const n = priorityNodes[i];
-      projVec.set(n.position[0], n.stemHeight + 0.35, n.position[2]);
+      const isSel = n.pool.id === selectedPoolId;
+      const isTrap = n.anomalyType === 1;
+      const h = spotlightActive && !isTrap ? n.stemHeight * 0.65 : n.stemHeight;
+      const worldY = isSel ? Math.min(h + 0.9, 5.8) + 0.12 : h + 0.35;
+
+      projVec.set(n.position[0], worldY, n.position[2]);
+      if (stageGroupRef.current) {
+        projVec.applyMatrix4(stageGroupRef.current.matrixWorld);
+      }
       projVec.project(camera);
 
       if (projVec.z > 1) {
-        el.style.opacity = "0";
+        onPinUpdate(n.pool.id, "0");
         continue;
       }
 
-      const sx = (projVec.x * 0.5 + 0.5) * size.width;
-      const sy = (-projVec.y * 0.5 + 0.5) * size.height - 16;
+      const rawX = (projVec.x * 0.5 + 0.5) * rect.width;
+      const rawY = (-projVec.y * 0.5 + 0.5) * rect.height;
 
-      if (sx < 16 || sx > size.width - 16 || sy < 86 || sy > size.height - 140) {
-        el.style.opacity = "0";
-        continue;
+      const elW = 124;
+      const elH = 26;
+      const halfW = elW * 0.5;
+
+      const clampedX = Math.min(rect.width - padX - halfW, Math.max(padX + halfW, rawX));
+      let clampedY = Math.min(maxY, Math.max(minY + elH, rawY));
+      const showStem = !isSel && Math.abs(clampedX - rawX) <= 16;
+
+      if (!isSel && cardRect) {
+        const halo = 14;
+        const left = clampedX - halfW;
+        const right = clampedX + halfW;
+        const top = clampedY - elH;
+        const bottom = clampedY;
+        const overlapsCard =
+          right > cardRect.left - halo &&
+          left < cardRect.right + halo &&
+          bottom > cardRect.top - halo &&
+          top < cardRect.bottom + halo;
+
+        if (overlapsCard) {
+          const nudgeTargetY = cardRect.top - halo;
+          if (clampedY - nudgeTargetY <= 28 && nudgeTargetY >= minY + elH) {
+            clampedY = nudgeTargetY;
+          } else {
+            onPinUpdate(n.pool.id, "0");
+            continue;
+          }
+        }
       }
 
-      const candidate = { x: sx - boxW * 0.5, y: sy - boxH, w: boxW, h: boxH };
-      const collides = boxes.some(
-        (b) =>
-          candidate.x < b.x + b.w + 6 &&
-          candidate.x + candidate.w + 6 > b.x &&
-          candidate.y < b.y + b.h + 4 &&
-          candidate.y + candidate.h + 4 > b.y
-      );
+      const candidate = { x: clampedX - halfW, y: clampedY - elH, w: elW, h: elH };
+      const collides =
+        !isSel &&
+        boxes.some(
+          (b) =>
+            candidate.x < b.x + b.w + 6 &&
+            candidate.x + candidate.w + 6 > b.x &&
+            candidate.y < b.y + b.h + 4 &&
+            candidate.y + candidate.h + 4 > b.y
+        );
 
       if (collides) {
-        el.style.opacity = "0";
+        onPinUpdate(n.pool.id, "0");
         continue;
       }
 
       boxes.push(candidate);
-      el.style.opacity = "1";
-      el.style.transform = `translate3d(${Math.round(sx)}px, ${Math.round(sy)}px, 0) translate(-50%, -100%)`;
+      onPinUpdate(
+        n.pool.id,
+        "1",
+        `translate3d(${clampedX.toFixed(1)}px, ${clampedY.toFixed(1)}px, 0) translate(-50%, -100%)`,
+        showStem
+      );
     }
   });
 
-  return (
-    <Html fullscreen style={{ pointerEvents: "none" }}>
-      <div className="pointer-events-none relative h-full w-full overflow-hidden">
-        {priorityNodes.map((n, idx) => {
-          const isSel = n.pool.id === selectedPoolId;
-          const color = RISK_BAND_COLORS[n.pool.riskBand];
-          return (
-            <button
-              key={n.pool.id}
-              ref={(el) => {
-                pinRefs.current[idx] = el;
-              }}
-              type="button"
-              onClick={() => onSelectPool(n.pool)}
-              style={{ opacity: 0, borderColor: isSel ? color : "#1C2127" }}
-              className="pointer-events-auto absolute top-0 left-0 flex flex-col items-center transition-opacity duration-150"
-            >
-              <span
-                style={{ borderColor: isSel ? color : "#1C2127" }}
-                className="flex items-center gap-1.5 rounded-[2px] border bg-[#0A0C0E]/92 px-1.5 py-0.5 font-mono text-[10px] text-[#ECEFF4] shadow-lg tabular-nums"
-              >
-                <span
-                  className="h-1.5 w-1.5 rounded-[1px]"
-                  style={{ backgroundColor: color }}
-                />
-                <span className="font-semibold">{n.pool.name}</span>
-                <span style={{ color }}>{n.pool.survivalScore}</span>
-              </span>
-              <span
-                className="h-3 w-px"
-                style={{ backgroundColor: isSel ? color : "#293c53" }}
-              />
-            </button>
-          );
-        })}
-      </div>
-    </Html>
-  );
+  return null;
 }
 
 class CanvasErrorBoundary extends React.Component<
@@ -1127,11 +1145,56 @@ export function SolanaTopologyCanvas({
   const [isDesktop, setIsDesktop] = useState(true);
   const [contextLost, setContextLost] = useState(false);
   const controlsRef = useRef<OrbitControlsImpl | null>(null);
+  const stageGroupRef = useRef<THREE.Group | null>(null);
   const userDraggingRef = useRef(false);
+  const pinRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const stemRefs = useRef<Record<string, HTMLSpanElement | null>>({});
+
+  const maxPins = isDesktop ? 5 : 3;
+  const priorityNodes = useMemo(() => {
+    const picked: PoolTopologyNode[] = [];
+    const seen = new Set<string>();
+    const selected = nodes.find((n) => n.pool.id === selectedPoolId);
+    if (selected) {
+      picked.push(selected);
+      seen.add(selected.pool.id);
+    }
+    const traps = nodes.filter(
+      (n) => !seen.has(n.pool.id) && n.pool.divergenceSignal === "STEALTH_DISTRIBUTION"
+    );
+    for (const t of traps) {
+      if (picked.length >= maxPins) break;
+      picked.push(t);
+      seen.add(t.pool.id);
+    }
+    const remaining = [...nodes]
+      .filter((n) => !seen.has(n.pool.id))
+      .sort((a, b) => b.pool.liquidityUsd - a.pool.liquidityUsd);
+    for (const r of remaining) {
+      if (picked.length >= maxPins) break;
+      picked.push(r);
+      seen.add(r.pool.id);
+    }
+    return picked;
+  }, [nodes, selectedPoolId, maxPins]);
 
   const selectedNode = useMemo(
     () => nodes.find((n) => n.pool.id === selectedPoolId) ?? null,
     [nodes, selectedPoolId]
+  );
+
+  const handlePinUpdate = useMemo(
+    () => (id: string, opacity: string, transform?: string, showStem?: boolean) => {
+      const el = pinRefs.current[id];
+      if (!el) return;
+      el.style.opacity = opacity;
+      if (transform) el.style.transform = transform;
+      const stemEl = stemRefs.current[id];
+      if (stemEl && showStem !== undefined) {
+        stemEl.style.display = showStem ? "block" : "none";
+      }
+    },
+    []
   );
 
   useEffect(() => {
@@ -1149,74 +1212,127 @@ export function SolanaTopologyCanvas({
     <CanvasErrorBoundary
       fallback={<WebGLFallbackTable pools={pools} onSelectPool={onSelectPool} />}
     >
-      <Canvas
-        dpr={[1, 2]}
-        gl={{
-          antialias: true,
-          powerPreference: "high-performance",
-          toneMapping: THREE.ACESFilmicToneMapping,
-          toneMappingExposure: LOOKDEV_CONFIG.toneMappingExposure,
-        }}
-        onCreated={({ gl }) => {
-          gl.domElement.addEventListener("webglcontextlost", (e) => {
-            e.preventDefault();
-            setContextLost(true);
-          });
-        }}
-        className="h-full w-full"
-      >
-        <PerspectiveCamera
-          makeDefault
-          position={CAMERA_PRESETS.orbit.pos}
-          fov={isDesktop ? LOOKDEV_CONFIG.desktopFovDeg : LOOKDEV_CONFIG.mobileFovDeg}
-          near={0.1}
-          far={120}
-        />
-        <color attach="background" args={[LOOKDEV_CONFIG.voidHex]} />
-        <fogExp2 attach="fog" args={[LOOKDEV_CONFIG.voidHex, 0.022]} />
-        <StudioEnvironmentIBL />
-        <PerformanceTelemetry />
-
-        <RadarFloor selectedNode={selectedNode} />
-        <SelectionReticle node={selectedNode} />
-        <MonolithSwarm
-          nodes={nodes}
-          selectedPoolId={selectedPoolId}
-          spotlightActive={spotlightActive}
-          hoveredIdx={hoveredIdx}
-          onHoverIdx={setHoveredIdx}
-          onSelectPool={onSelectPool}
-        />
-        <ProjectedCalloutsOverlay
-          nodes={nodes}
-          selectedPoolId={selectedPoolId}
-          isDesktop={isDesktop}
-          onSelectPool={onSelectPool}
-        />
-
-        <CameraRig
-          preset={cameraPreset}
-          flyTarget={flyTarget}
-          nodes={nodes}
-          isDesktop={isDesktop}
-          controlsRef={controlsRef}
-          userDraggingRef={userDraggingRef}
-        />
-        <OrbitControls
-          ref={controlsRef}
-          enableDamping
-          dampingFactor={0.07}
-          minDistance={LOOKDEV_CONFIG.minDistance}
-          maxDistance={LOOKDEV_CONFIG.maxDistance}
-          maxPolarAngle={LOOKDEV_CONFIG.maxPolarAngle}
-          onStart={() => {
-            userDraggingRef.current = true;
+      <div className="relative h-full w-full">
+        <Canvas
+          dpr={[1, 2]}
+          gl={{
+            antialias: true,
+            powerPreference: "high-performance",
+            toneMapping: THREE.ACESFilmicToneMapping,
+            toneMappingExposure: LOOKDEV_CONFIG.toneMappingExposure,
           }}
-          onEnd={() => {
-            userDraggingRef.current = false;
+          onCreated={({ gl }) => {
+            gl.domElement.addEventListener("webglcontextlost", (e) => {
+              e.preventDefault();
+              setContextLost(true);
+            });
           }}
-        />
-      </Canvas>
+          className="h-full w-full"
+        >
+          <PerspectiveCamera
+            makeDefault
+            position={CAMERA_PRESETS.orbit.pos}
+            fov={isDesktop ? LOOKDEV_CONFIG.desktopFovDeg : LOOKDEV_CONFIG.mobileFovDeg}
+            near={0.1}
+            far={120}
+          />
+          <color attach="background" args={[LOOKDEV_CONFIG.voidHex]} />
+          <fogExp2 attach="fog" args={[LOOKDEV_CONFIG.voidHex, 0.022]} />
+          <StudioEnvironmentIBL />
+          <PerformanceTelemetry />
+
+          <group ref={stageGroupRef}>
+            <RadarFloor
+              selectedNode={selectedNode}
+              spotlightActive={spotlightActive}
+              isMobile={!isDesktop}
+            />
+            <SelectionReticle node={selectedNode} />
+            <MonolithSwarm
+              nodes={nodes}
+              selectedPoolId={selectedPoolId}
+              spotlightActive={spotlightActive}
+              hoveredIdx={hoveredIdx}
+              onHoverIdx={setHoveredIdx}
+              onSelectPool={onSelectPool}
+            />
+          </group>
+          <CalloutProjector
+            priorityNodes={priorityNodes}
+            selectedPoolId={selectedPoolId}
+            spotlightActive={spotlightActive}
+            isDesktop={isDesktop}
+            stageGroupRef={stageGroupRef}
+            controlsRef={controlsRef}
+            onPinUpdate={handlePinUpdate}
+          />
+
+          <CameraRig
+            preset={cameraPreset}
+            flyTarget={flyTarget}
+            nodes={nodes}
+            isDesktop={isDesktop}
+            controlsRef={controlsRef}
+            userDraggingRef={userDraggingRef}
+          />
+          <OrbitControls
+            ref={controlsRef}
+            enableDamping
+            dampingFactor={0.07}
+            minDistance={LOOKDEV_CONFIG.minDistance}
+            maxDistance={LOOKDEV_CONFIG.maxDistance}
+            maxPolarAngle={LOOKDEV_CONFIG.maxPolarAngle}
+            onStart={() => {
+              userDraggingRef.current = true;
+            }}
+            onEnd={() => {
+              userDraggingRef.current = false;
+            }}
+          />
+        </Canvas>
+
+        {/* Sibling DOM Pin Overlay (exact CSS pixel coordinates) */}
+        <div className="pointer-events-none absolute inset-0 overflow-hidden">
+          {priorityNodes.map((n) => {
+            const isSel = n.pool.id === selectedPoolId;
+            const color = RISK_BAND_COLORS[n.pool.riskBand];
+            return (
+              <button
+                key={n.pool.id}
+                ref={(el) => {
+                  pinRefs.current[n.pool.id] = el;
+                }}
+                type="button"
+                onClick={() => onSelectPool(n.pool)}
+                style={{ opacity: 0 }}
+                className="pointer-events-auto absolute top-0 left-0 flex flex-col items-center transition-opacity duration-150"
+              >
+                <span
+                  style={{ borderColor: isSel ? color : "#1C2127" }}
+                  className="flex items-center gap-1.5 whitespace-nowrap rounded-[2px] border bg-[#0A0C0E]/94 px-1.5 py-0.5 font-mono text-[10px] text-[#ECEFF4] shadow-lg tabular-nums"
+                >
+                  <span
+                    className="h-1.5 w-1.5 rounded-[1px]"
+                    style={{ backgroundColor: color }}
+                  />
+                  <span className="font-semibold">{n.pool.name}</span>
+                  <span style={{ color }}>{n.pool.survivalScore}</span>
+                </span>
+                <span
+                  ref={(el) => {
+                    stemRefs.current[n.pool.id] = el;
+                  }}
+                  className="h-2.5 w-px"
+                  style={{
+                    display: isSel ? "none" : "block",
+                    backgroundColor: isSel ? color : "#293c53",
+                  }}
+                />
+              </button>
+            );
+          })}
+        </div>
+      </div>
     </CanvasErrorBoundary>
   );
 }

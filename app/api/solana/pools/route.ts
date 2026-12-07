@@ -6,7 +6,7 @@ import {
   type ScoredSolanaPool,
 } from "@/lib/coingecko/schema";
 
-const CACHE_TTL_MS = 60_000;
+const CACHE_TTL_MS = 30_000;
 
 interface CacheEntry {
   pools: ScoredSolanaPool[];
@@ -17,6 +17,7 @@ interface CacheEntry {
 }
 
 const poolCache = new Map<string, CacheEntry>();
+const inflightPools = new Map<string, Promise<CacheEntry>>();
 
 const COINGECKO_ATTRIBUTION = {
   text: "Powered by Coingecko API | On-chain data provided by GeckoTerminal",
@@ -26,12 +27,13 @@ const COINGECKO_ATTRIBUTION = {
 
 export function clearPoolsCache(): void {
   poolCache.clear();
+  inflightPools.clear();
 }
 
 function buildResponseHeaders(originSource: "live" | "fixture"): HeadersInit {
   if (originSource === "live") {
     return {
-      "Cache-Control": "public, s-maxage=60, stale-while-revalidate=120",
+      "Cache-Control": "public, s-maxage=30, stale-while-revalidate=60",
       "X-Data-Source": "live",
     };
   }
@@ -39,6 +41,75 @@ function buildResponseHeaders(originSource: "live" | "fixture"): HeadersInit {
     "Cache-Control": "no-store",
     "X-Data-Source": "fixture",
   };
+}
+
+async function fetchPoolsSingleflight(
+  cacheKey: string,
+  endpoint: string,
+  headerName: string,
+  apiKey: string,
+  limit: number,
+  staleEntry: CacheEntry | undefined
+): Promise<{ entry: CacheEntry; cacheHit: boolean }> {
+  const existing = inflightPools.get(cacheKey);
+  if (existing) {
+    const entry = await existing;
+    return { entry, cacheHit: true };
+  }
+
+  const task = (async (): Promise<CacheEntry> => {
+    const now = Date.now();
+    try {
+      const upstream = await fetch(endpoint, {
+        headers: {
+          [headerName]: apiKey,
+          Accept: "application/json",
+        },
+        cache: "no-store",
+      });
+
+      if (!upstream.ok) {
+        throw new Error(`CoinGecko upstream HTTP ${upstream.status}`);
+      }
+
+      const rawJson: unknown = await upstream.json();
+      const pools = transformPoolRecords(rawJson, now).slice(0, limit);
+      const regime = computeMarketRegime(pools);
+      const entry: CacheEntry = {
+        pools,
+        regime,
+        cachedAt: new Date(now).toISOString(),
+        expiresAt: now + CACHE_TTL_MS,
+        source: "live",
+      };
+      poolCache.set(cacheKey, entry);
+      return entry;
+    } catch {
+      // Stale-on-error fallback: preserve live data on transient 429/5xx
+      if (staleEntry && staleEntry.source === "live") {
+        const refreshed: CacheEntry = {
+          ...staleEntry,
+          expiresAt: now + 15_000,
+        };
+        poolCache.set(cacheKey, refreshed);
+        return refreshed;
+      }
+      const pools = transformPoolRecords(SOLANA_POOLS_FIXTURE, now).slice(0, limit);
+      return {
+        pools,
+        regime: computeMarketRegime(pools),
+        cachedAt: new Date(now).toISOString(),
+        expiresAt: now + 10_000,
+        source: "fixture",
+      };
+    } finally {
+      inflightPools.delete(cacheKey);
+    }
+  })();
+
+  inflightPools.set(cacheKey, task);
+  const entry = await task;
+  return { entry, cacheHit: false };
 }
 
 export async function GET(request: NextRequest): Promise<NextResponse> {
@@ -61,7 +132,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
         source: "cache",
         originSource: cached.source,
         cachedAt: cached.cachedAt,
-        ttlSeconds: 60,
+        ttlSeconds: 30,
         attribution: COINGECKO_ATTRIBUTION,
         regime: cached.regime,
         pools: cached.pools,
@@ -88,7 +159,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       {
         source: "fixture",
         cachedAt,
-        ttlSeconds: 60,
+        ttlSeconds: 30,
         attribution: COINGECKO_ATTRIBUTION,
         regime,
         pools,
@@ -109,58 +180,25 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
         ? `${baseUrl}/onchain/networks/solana/trending_pools?include=base_token,dex`
         : `${baseUrl}/onchain/networks/solana/pools?include=base_token,dex`;
 
-  try {
-    const upstream = await fetch(endpoint, {
-      headers: {
-        [headerName]: apiKey,
-        Accept: "application/json",
-      },
-      next: { revalidate: 60 },
-    });
+  const { entry, cacheHit } = await fetchPoolsSingleflight(
+    cacheKey,
+    endpoint,
+    headerName,
+    apiKey,
+    limit,
+    cached
+  );
 
-    if (!upstream.ok) {
-      throw new Error(`CoinGecko upstream HTTP ${upstream.status}`);
-    }
-
-    const rawJson: unknown = await upstream.json();
-    const pools = transformPoolRecords(rawJson, now).slice(0, limit);
-    const regime = computeMarketRegime(pools);
-    const cachedAt = new Date(now).toISOString();
-
-    poolCache.set(cacheKey, {
-      pools,
-      regime,
-      cachedAt,
-      expiresAt: now + CACHE_TTL_MS,
-      source: "live",
-    });
-
-    return NextResponse.json(
-      {
-        source: "live",
-        cachedAt,
-        ttlSeconds: 60,
-        attribution: COINGECKO_ATTRIBUTION,
-        regime,
-        pools,
-      },
-      { headers: buildResponseHeaders("live") }
-    );
-  } catch (err) {
-    const pools = transformPoolRecords(SOLANA_POOLS_FIXTURE, now).slice(0, limit);
-    const regime = computeMarketRegime(pools);
-    const cachedAt = new Date(now).toISOString();
-    return NextResponse.json(
-      {
-        source: "fixture",
-        fallbackReason: err instanceof Error ? err.message : "Upstream error",
-        cachedAt,
-        ttlSeconds: 60,
-        attribution: COINGECKO_ATTRIBUTION,
-        regime,
-        pools,
-      },
-      { status: 200, headers: buildResponseHeaders("fixture") }
-    );
-  }
+  return NextResponse.json(
+    {
+      source: cacheHit ? "cache" : entry.source,
+      originSource: entry.source,
+      cachedAt: entry.cachedAt,
+      ttlSeconds: 30,
+      attribution: COINGECKO_ATTRIBUTION,
+      regime: entry.regime,
+      pools: entry.pools,
+    },
+    { headers: buildResponseHeaders(entry.source) }
+  );
 }

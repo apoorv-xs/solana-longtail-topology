@@ -12,8 +12,14 @@ const geistMono = Geist_Mono({
   subsets: ["latin"],
 });
 
+const SITE_URL =
+  process.env.NEXT_PUBLIC_SITE_URL?.trim() ||
+  (process.env.VERCEL_PROJECT_PRODUCTION_URL
+    ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+    : "https://solana-longtail-topology.vercel.app");
+
 export const metadata: Metadata = {
-  metadataBase: new URL(process.env.NEXT_PUBLIC_APP_URL ?? "https://solana-topology.vercel.app"),
+  metadataBase: new URL(SITE_URL),
   title: "Solana Long-Tail Liquidity & Survival Topology",
   description:
     "Institutional 3D spatial intelligence for Solana DEX pool liquidity depth, bot-wash inflation, stealth distribution traps, and market regime telemetry.",

@@ -45,5 +45,8 @@ An interactive 60 FPS 3D cartographic bathymetry & microstructure terminal built
 ### Desktop (`1280x800`)
 ![Desktop](docs/screenshots/desktop-1280x800.png)
 
+### Desktop Stealth Traps Spotlight (`1280x800`)
+![Desktop Spotlight](docs/screenshots/desktop-spotlight-1280x800.png)
+
 ### Mobile (`390x844`)
 ![Mobile](docs/screenshots/mobile-390x844.png)

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 
-const CACHE_TTL_MS = 60_000;
+const CACHE_TTL_MS = 45_000;
 
 const OhlcvResponseSchema = z.object({
   data: z.object({
@@ -39,6 +39,7 @@ interface OhlcvCacheEntry {
 }
 
 const ohlcvCache = new Map<string, OhlcvCacheEntry>();
+const inflightOhlcv = new Map<string, Promise<OhlcvCacheEntry>>();
 
 function buildFixtureCandles(nowMs: number): OhlcvCandle[] {
   const baseSec = Math.floor(nowMs / 1000) - 24 * 3600;
@@ -66,6 +67,80 @@ function summarizeCandles(candles: OhlcvCandle[]) {
   return { high24h, low24h, drawdownFromHighPct };
 }
 
+function buildOhlcvHeaders(originSource: "live" | "fixture"): HeadersInit {
+  if (originSource === "live") {
+    return {
+      "Cache-Control": "public, s-maxage=45, stale-while-revalidate=120",
+      "X-Data-Source": "live",
+    };
+  }
+  return {
+    "Cache-Control": "no-store",
+    "X-Data-Source": "fixture",
+  };
+}
+
+async function fetchOhlcvSingleflight(
+  address: string,
+  endpoint: string,
+  headerName: string,
+  apiKey: string,
+  staleEntry: OhlcvCacheEntry | undefined
+): Promise<OhlcvCacheEntry> {
+  const existing = inflightOhlcv.get(address);
+  if (existing) return existing;
+
+  const task = (async (): Promise<OhlcvCacheEntry> => {
+    const now = Date.now();
+    try {
+      const upstream = await fetch(endpoint, {
+        headers: { [headerName]: apiKey, Accept: "application/json" },
+        cache: "no-store",
+      });
+      if (!upstream.ok) {
+        throw new Error(`CoinGecko OHLCV HTTP ${upstream.status}`);
+      }
+      const rawJson: unknown = await upstream.json();
+      const parsed = OhlcvResponseSchema.parse(rawJson);
+      const candles: OhlcvCandle[] = [...parsed.data.attributes.ohlcv_list]
+        .sort((a, b) => a[0] - b[0])
+        .map(([t, o, h, l, c, v]) => ({ t, o, h, l, c, v }));
+      const summary = summarizeCandles(candles);
+
+      const entry: OhlcvCacheEntry = {
+        candles,
+        ...summary,
+        source: "live",
+        expiresAt: now + CACHE_TTL_MS,
+      };
+      ohlcvCache.set(address, entry);
+      return entry;
+    } catch {
+      if (staleEntry && staleEntry.source === "live") {
+        const refreshed: OhlcvCacheEntry = {
+          ...staleEntry,
+          expiresAt: now + 15_000,
+        };
+        ohlcvCache.set(address, refreshed);
+        return refreshed;
+      }
+      const candles = buildFixtureCandles(now);
+      const summary = summarizeCandles(candles);
+      return {
+        candles,
+        ...summary,
+        source: "fixture",
+        expiresAt: now + 10_000,
+      };
+    } finally {
+      inflightOhlcv.delete(address);
+    }
+  })();
+
+  inflightOhlcv.set(address, task);
+  return task;
+}
+
 export async function GET(
   _request: NextRequest,
   context: { params: Promise<{ address: string }> }
@@ -87,15 +162,7 @@ export async function GET(
         drawdownFromHighPct: cached.drawdownFromHighPct,
         candles: cached.candles,
       },
-      {
-        headers:
-          cached.source === "live"
-            ? {
-                "Cache-Control": "public, s-maxage=60, stale-while-revalidate=120",
-                "X-Data-Source": "live",
-              }
-            : { "Cache-Control": "no-store", "X-Data-Source": "fixture" },
-      }
+      { headers: buildOhlcvHeaders(cached.source) }
     );
   }
 
@@ -113,7 +180,7 @@ export async function GET(
     });
     return NextResponse.json(
       { source: "fixture", ...summary, candles },
-      { headers: { "Cache-Control": "no-store", "X-Data-Source": "fixture" } }
+      { headers: buildOhlcvHeaders("fixture") }
     );
   }
 
@@ -126,43 +193,22 @@ export async function GET(
     address
   )}/ohlcv/hour?aggregate=1&limit=24`;
 
-  try {
-    const upstream = await fetch(endpoint, {
-      headers: { [headerName]: apiKey, Accept: "application/json" },
-      next: { revalidate: 60 },
-    });
-    if (!upstream.ok) {
-      throw new Error(`CoinGecko OHLCV HTTP ${upstream.status}`);
-    }
-    const rawJson: unknown = await upstream.json();
-    const parsed = OhlcvResponseSchema.parse(rawJson);
-    const candles: OhlcvCandle[] = [...parsed.data.attributes.ohlcv_list]
-      .sort((a, b) => a[0] - b[0])
-      .map(([t, o, h, l, c, v]) => ({ t, o, h, l, c, v }));
-    const summary = summarizeCandles(candles);
+  const entry = await fetchOhlcvSingleflight(
+    address,
+    endpoint,
+    headerName,
+    apiKey,
+    cached
+  );
 
-    ohlcvCache.set(address, {
-      candles,
-      ...summary,
-      source: "live",
-      expiresAt: now + CACHE_TTL_MS,
-    });
-
-    return NextResponse.json(
-      { source: "live", ...summary, candles },
-      {
-        headers: {
-          "Cache-Control": "public, s-maxage=60, stale-while-revalidate=120",
-          "X-Data-Source": "live",
-        },
-      }
-    );
-  } catch {
-    const candles = buildFixtureCandles(now);
-    const summary = summarizeCandles(candles);
-    return NextResponse.json(
-      { source: "fixture", ...summary, candles },
-      { headers: { "Cache-Control": "no-store", "X-Data-Source": "fixture" } }
-    );
-  }
+  return NextResponse.json(
+    {
+      source: entry.source,
+      high24h: entry.high24h,
+      low24h: entry.low24h,
+      drawdownFromHighPct: entry.drawdownFromHighPct,
+      candles: entry.candles,
+    },
+    { headers: buildOhlcvHeaders(entry.source) }
+  );
 }
