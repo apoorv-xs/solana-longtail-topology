@@ -1,5 +1,8 @@
 # Solana Long-Tail Liquidity & Survival Topology
 
+**Live Production App:** https://solana-longtail-topology.vercel.app  
+**Public Repository:** https://github.com/apoorv-xs/solana-longtail-topology
+
 An interactive 60 FPS 3D cartographic bathymetry & microstructure terminal built for the **CoinGecko x Superteam "Long Tail" Hackathon** (*Analytics, Data & Media* track). It turns raw Solana onchain DEX pool telemetry into bot-wash detection, stealth-dump divergence alerts, and live market regime intelligence.
 
 ## How Coingecko API is used
