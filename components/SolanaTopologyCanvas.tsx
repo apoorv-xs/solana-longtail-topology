@@ -2,15 +2,22 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { Canvas, useFrame, useThree, type ThreeEvent } from "@react-three/fiber";
 import { Html, OrbitControls, PerspectiveCamera } from "@react-three/drei";
 import type { OrbitControls as OrbitControlsImpl } from "three-stdlib";
 import type { ScoredSolanaPool } from "@/lib/coingecko/schema";
 import {
+  computeBoundingCameraPose,
   computePoolTopologyLayout,
   RISK_BAND_COLORS,
   type PoolTopologyNode,
 } from "@/lib/coingecko/topology";
+import {
+  DEX_SECTORS,
+  formatDexName,
+  LOOKDEV_CONFIG,
+} from "@/lib/scene/lookdevConfig";
 
 export type CameraPreset = "orbit" | "core" | "top";
 
@@ -20,168 +27,438 @@ const CAMERA_PRESETS: Record<
   CameraPreset,
   { pos: [number, number, number]; target: [number, number, number] }
 > = {
-  orbit: { pos: [14.5, 10.5, 15.5], target: [0, 2.0, 0] },
-  core: { pos: [7.5, 5.2, 8.5], target: [0, 2.8, 0] },
-  top: { pos: [0.01, 24.0, 0.01], target: [0, 0, 0] },
+  orbit: { pos: [15.5, 11.2, 15.5], target: [-1.4, 1.4, 0] },
+  core: { pos: [8.4, 5.4, 8.4], target: [-0.8, 1.8, 0] },
+  top: { pos: [0.01, 27.0, 0.01], target: [0, 0, 0] },
 };
 
-const BATHYMETRY_VERTEX = /* glsl */ `
-  uniform vec4 uPools[50];
-  uniform int uPoolCount;
+// 1. Radar & Bathymetric Floor Shader (PlaneGeometry 60x60, 1 draw call)
+const FLOOR_VERTEX = /* glsl */ `
   varying vec3 vWorldPos;
-  varying float vElevation;
-
   void main() {
-    vec3 pos = position;
-    float well = 0.0;
-    for (int i = 0; i < 50; i++) {
-      if (i >= uPoolCount) break;
-      vec2 p = uPools[i].xy;
-      float strength = uPools[i].z;
-      float d2 = dot(pos.xz - p, pos.xz - p);
-      well -= exp(-d2 / 3.8) * (0.35 + strength * 0.65);
-    }
-    float radial = length(pos.xz);
-    float shelf = -exp(-(radial * radial) / 110.0) * 0.25;
-    pos.y += well + shelf;
-    vElevation = pos.y;
-    vec4 worldPosition = modelMatrix * vec4(pos, 1.0);
-    vWorldPos = worldPosition.xyz;
-    gl_Position = projectionMatrix * viewMatrix * worldPosition;
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vWorldPos = wp.xyz;
+    gl_Position = projectionMatrix * viewMatrix * wp;
   }
 `;
 
-const BATHYMETRY_FRAGMENT = /* glsl */ `
+const FLOOR_FRAGMENT = /* glsl */ `
   uniform vec3 uSelectedPos;
   uniform float uHasSelected;
   varying vec3 vWorldPos;
-  varying float vElevation;
 
   void main() {
-    float radial = length(vWorldPos.xz);
-    vec3 baseCarbon = vec3(0.024, 0.027, 0.035);
-    vec3 deepSlate = vec3(0.047, 0.063, 0.086);
-    float depthMix = clamp(-vElevation * 0.9, 0.0, 1.0);
-    vec3 color = mix(baseCarbon, deepSlate, depthMix);
+    vec2 xz = vWorldPos.xz;
+    float radial = length(xz);
 
-    // Anti-aliased bathymetric iso-contours
-    float contourFreq = 6.5;
-    float c = abs(fract(vElevation * contourFreq - 0.5) - 0.5) / max(fwidth(vElevation * contourFreq), 0.0001);
-    float contourLine = 1.0 - smoothstep(0.0, 1.4, c);
-    color = mix(color, vec3(0.11, 0.14, 0.19), contourLine * 0.55);
+    vec3 voidCol = vec3(0.020, 0.027, 0.035); // #050709
+    vec3 gridCol = vec3(0.114, 0.165, 0.231); // #1d2a3b
+    vec3 isoCol  = vec3(0.161, 0.235, 0.325); // #293c53
 
-    // Polar sonar distance ticks at r = 4.5, 9.0, 13.5
-    float rDist = min(abs(radial - 4.5), min(abs(radial - 9.0), abs(radial - 13.5)));
-    float ringAA = fwidth(radial);
-    float ringMask = 1.0 - smoothstep(0.015, 0.015 + ringAA * 1.5, rDist);
-    float angle = atan(vWorldPos.z, vWorldPos.x);
-    float tickDash = step(0.15, fract(angle * 24.0 / 6.2831853));
-    color = mix(color, vec3(0.18, 0.23, 0.30), ringMask * tickDash * 0.65);
+    // 2-unit architectural grid via fwidth
+    vec2 coord = xz * 0.5;
+    vec2 gridAA = abs(fract(coord - 0.5) - 0.5) / max(fwidth(coord), vec2(0.0001));
+    float gridLine = 1.0 - min(min(gridAA.x, gridAA.y), 1.0);
+    vec3 col = mix(voidCol, gridCol, gridLine * 0.45);
 
-    // Subtle targeting glow around selected pylon
+    // Concentric iso-contour rings (every 2u + 3 risk rings at 3.8, 7.8, 11.8)
+    float ringFreq = radial * 0.5;
+    float ringAA = abs(fract(ringFreq - 0.5) - 0.5) / max(fwidth(ringFreq), 0.0001);
+    float ringLine = 1.0 - smoothstep(0.0, 1.35, ringAA);
+    col = mix(col, isoCol, ringLine * 0.35);
+
+    float riskDist = min(abs(radial - 3.8), min(abs(radial - 7.8), abs(radial - 11.8)));
+    float riskAA = fwidth(radial);
+    float riskMask = 1.0 - smoothstep(0.02, 0.02 + riskAA * 1.6, riskDist);
+    col = mix(col, isoCol * 1.25, riskMask * 0.72);
+
+    // 4 DEX sector divider hairlines (angles 0, PI/2, PI, 3PI/2)
+    float axisDist = min(abs(xz.x), abs(xz.y));
+    float axisAA = min(fwidth(xz.x), fwidth(xz.y));
+    float axisMask = (1.0 - smoothstep(0.015, 0.015 + axisAA * 1.5, axisDist)) * step(1.6, radial);
+    col = mix(col, isoCol, axisMask * 0.45);
+
+    // Dynamic focal spotlight under selected monolith
     if (uHasSelected > 0.5) {
-      float selDist = length(vWorldPos.xz - uSelectedPos.xz);
-      float selGlow = exp(-selDist * selDist * 0.65);
-      color += vec3(0.05, 0.14, 0.12) * selGlow;
+      float dSel = length(xz - uSelectedPos.xz);
+      float spot = exp(-dSel * dSel * 0.38);
+      col += vec3(0.06, 0.14, 0.13) * spot;
     }
 
-    // Horizon vignette fade into matte carbon #060709
-    float horizonFade = smoothstep(14.0, 23.8, radial);
-    color = mix(color, baseCarbon, horizonFade);
+    // Smooth radial distance fade into #050709
+    float fade = smoothstep(14.5, 27.5, radial);
+    col = mix(col, voidCol, fade);
 
-    gl_FragColor = vec4(color, 1.0);
+    gl_FragColor = vec4(col, 1.0);
   }
 `;
 
-function CameraRig({
-  preset,
-  flyTarget,
-  controlsRef,
-  userDraggingRef,
-}: {
-  preset: CameraPreset;
-  flyTarget: [number, number, number] | null;
-  controlsRef: React.RefObject<OrbitControlsImpl | null>;
-  userDraggingRef: React.MutableRefObject<boolean>;
-}) {
-  const { camera } = useThree();
-  const targetVec = useMemo(() => new THREE.Vector3(), []);
-  const posVec = useMemo(() => new THREE.Vector3(), []);
-  const activeGoal = useRef<{
-    pos: [number, number, number];
-    target: [number, number, number];
-  } | null>(null);
-  const lastPreset = useRef<CameraPreset>(preset);
-  const lastFlyKey = useRef<string>("");
+// 2. Monolith Chassis Instanced GLSL Shader
+const MONOLITH_VERTEX = /* glsl */ `
+  attribute vec3 aColor;
+  attribute vec4 aMeta; // x=healthNorm, y=velocityPulse, z=orderFlowSign, w=anomalyType
+  varying vec3 vColor;
+  varying vec4 vMeta;
+  varying float vLocalY;
+  varying vec3 vViewNormal;
+  varying vec3 vViewDir;
+
+  void main() {
+    vColor = aColor;
+    vMeta = aMeta;
+    vLocalY = position.y + 0.5; // 0 at base, 1 at top
+
+    vec4 worldPos = modelMatrix * instanceMatrix * vec4(position, 1.0);
+    vec4 mvPos = viewMatrix * worldPos;
+    vViewDir = normalize(-mvPos.xyz);
+
+    mat3 normalMat = mat3(viewMatrix * modelMatrix * instanceMatrix);
+    vViewNormal = normalize(normalMat * normal);
+
+    gl_Position = projectionMatrix * mvPos;
+  }
+`;
+
+const MONOLITH_FRAGMENT = /* glsl */ `
+  uniform float uTime;
+  uniform float uSpotlightMix;
+  varying vec3 vColor;
+  varying vec4 vMeta;
+  varying float vLocalY;
+  varying vec3 vViewNormal;
+  varying vec3 vViewDir;
+
+  void main() {
+    vec3 obsLow  = vec3(0.027, 0.043, 0.067); // #070b11
+    vec3 obsHigh = vec3(0.075, 0.110, 0.161); // #131c29
+
+    // Ground AO darkening near bottom 15%
+    float ao = smoothstep(0.0, 0.16, vLocalY);
+    vec3 base = mix(obsLow, obsHigh, vLocalY) * mix(0.45, 1.0, ao);
+
+    // Elevation micro-ticks
+    float tick = step(0.92, fract(vLocalY * 12.0));
+    base += vec3(0.04, 0.06, 0.08) * tick * ao;
+
+    // Directional order-flow scanlines (up = net buy, down = net sell)
+    float flowWave = sin((vLocalY * 18.0 - uTime * 2.8 * vMeta.z) * 3.14159);
+    float scan = smoothstep(0.6, 1.0, flowWave) * 0.14 * ao;
+    base += vColor * scan;
+
+    // Top 18% luminous regime collar
+    float collar = smoothstep(0.80, 0.84, vLocalY);
+    vec3 col = mix(base, vColor * 0.92, collar * 0.85);
+
+    // View-space Fresnel rim glow
+    float fresnel = pow(1.0 - max(dot(normalize(vViewNormal), normalize(vViewDir)), 0.0), 2.6);
+    col += vColor * fresnel * 0.55;
+
+    // Stealth Spotlight dimming for non-trap pools (anomalyType != 1.0)
+    float isTrap = step(0.5, vMeta.w) * (1.0 - step(1.5, vMeta.w));
+    float dimFactor = mix(1.0, mix(0.18, 1.15, isTrap), uSpotlightMix);
+    float luma = dot(col, vec3(0.299, 0.587, 0.114));
+    vec3 desaturated = mix(vec3(luma), col, mix(1.0, mix(0.2, 1.0, isTrap), uSpotlightMix));
+
+    gl_FragColor = vec4(desaturated * dimFactor, 1.0);
+  }
+`;
+
+// 3. Base Telemetry Ring Instanced GLSL Shader (partial atan arc)
+const TELEMETRY_RING_VERTEX = /* glsl */ `
+  attribute vec3 aColor;
+  attribute vec4 aMeta;
+  varying vec3 vColor;
+  varying vec4 vMeta;
+  varying vec2 vUv;
+
+  void main() {
+    vColor = aColor;
+    vMeta = aMeta;
+    vUv = uv * 2.0 - 1.0;
+    gl_Position = projectionMatrix * viewMatrix * modelMatrix * instanceMatrix * vec4(position, 1.0);
+  }
+`;
+
+const TELEMETRY_RING_FRAGMENT = /* glsl */ `
+  uniform float uSpotlightMix;
+  varying vec3 vColor;
+  varying vec4 vMeta;
+  varying vec2 vUv;
+
+  void main() {
+    float r = length(vUv);
+    float ringMask = smoothstep(0.72, 0.76, r) * (1.0 - smoothstep(0.86, 0.90, r));
+    if (ringMask < 0.02) discard;
+
+    float ang = (atan(vUv.y, vUv.x) + 3.14159265) / 6.2831853;
+    float arcFill = step(ang, clamp(vMeta.y, 0.12, 1.0));
+    float alpha = ringMask * mix(0.16, 0.85, arcFill);
+
+    float isTrap = step(0.5, vMeta.w) * (1.0 - step(1.5, vMeta.w));
+    alpha *= mix(1.0, mix(0.14, 1.0, isTrap), uSpotlightMix);
+
+    gl_FragColor = vec4(vColor, alpha);
+  }
+`;
+
+// 4. Anomaly Shell Instanced GLSL Shader (Stealth hatch / Bot 4Hz bands)
+const ANOMALY_SHELL_VERTEX = /* glsl */ `
+  attribute vec3 aColor;
+  attribute vec4 aMeta;
+  varying vec3 vColor;
+  varying vec4 vMeta;
+  varying vec2 vUv;
+
+  void main() {
+    vColor = aColor;
+    vMeta = aMeta;
+    vUv = uv;
+    gl_Position = projectionMatrix * viewMatrix * modelMatrix * instanceMatrix * vec4(position, 1.0);
+  }
+`;
+
+const ANOMALY_SHELL_FRAGMENT = /* glsl */ `
+  uniform float uTime;
+  varying vec3 vColor;
+  varying vec4 vMeta;
+  varying vec2 vUv;
+
+  void main() {
+    if (vMeta.w < 0.5) discard;
+
+    float alpha = 0.0;
+    vec3 col = vColor;
+
+    if (vMeta.w < 1.5) {
+      // Stealth Distribution: downward-draining crimson diagonal hatch cage
+      float diag = fract((vUv.x * 8.0 + vUv.y * 6.0) + uTime * 1.4);
+      float hatch = smoothstep(0.72, 0.86, diag);
+      col = vec3(1.0, 0.231, 0.361); // #FF3B5C
+      alpha = hatch * 0.52 * (1.0 - vUv.y * 0.35);
+    } else {
+      // Bot-Inflated: quantized 4Hz synthetic interference bands
+      float qTime = floor(uTime * 4.0) * 0.25;
+      float band = step(0.76, fract(vUv.y * 9.0 + qTime * 1.7));
+      col = vec3(1.0, 0.624, 0.110); // #FF9F1C
+      alpha = band * 0.32;
+    }
+
+    if (alpha < 0.02) discard;
+    gl_FragColor = vec4(col, alpha);
+  }
+`;
+
+// 5. Selection Ground Bracket & Height-Capped Vertical Beam Shaders
+const RETICLE_VERTEX = /* glsl */ `
+  varying vec2 vUv;
+  void main() {
+    vUv = uv * 2.0 - 1.0;
+    gl_Position = projectionMatrix * viewMatrix * modelMatrix * vec4(position, 1.0);
+  }
+`;
+
+const RETICLE_FRAGMENT = /* glsl */ `
+  uniform vec3 uColor;
+  varying vec2 vUv;
+
+  void main() {
+    float r = length(vUv);
+    float ring = smoothstep(0.76, 0.80, r) * (1.0 - smoothstep(0.88, 0.92, r));
+    // 4 quadrant brackets
+    float qx = abs(vUv.x);
+    float qy = abs(vUv.y);
+    float bracketMask = step(0.28, min(qx, qy));
+    float alpha = ring * bracketMask * 0.9;
+    if (alpha < 0.02) discard;
+    gl_FragColor = vec4(uColor, alpha);
+  }
+`;
+
+const BEAM_VERTEX = /* glsl */ `
+  varying float vLocalY;
+  void main() {
+    vLocalY = position.y + 0.5;
+    gl_Position = projectionMatrix * viewMatrix * modelMatrix * vec4(position, 1.0);
+  }
+`;
+
+const BEAM_FRAGMENT = /* glsl */ `
+  uniform vec3 uColor;
+  uniform float uBeamHeight;
+  varying float vLocalY;
+
+  void main() {
+    // Fade alpha smoothly to 0 over the top 0.55u so beam never pierces top HUD
+    float fadeZone = min(0.55 / max(uBeamHeight, 0.6), 0.45);
+    float alpha = (1.0 - smoothstep(1.0 - fadeZone, 1.0, vLocalY)) * 0.55;
+    if (alpha < 0.01) discard;
+    gl_FragColor = vec4(uColor, alpha);
+  }
+`;
+
+function StudioEnvironmentIBL() {
+  const gl = useThree((s) => s.gl);
+  const set = useThree((s) => s.set);
 
   useEffect(() => {
-    if (lastPreset.current !== preset) {
-      lastPreset.current = preset;
-      activeGoal.current = CAMERA_PRESETS[preset];
-    }
-  }, [preset]);
+    const pmrem = new THREE.PMREMGenerator(gl);
+    const room = new RoomEnvironment();
+    const envTarget = pmrem.fromScene(room, 0.04);
+    set({ environment: envTarget.texture });
+    room.dispose();
 
-  useEffect(() => {
-    if (!flyTarget) return;
-    const key = flyTarget.join(",");
-    if (key !== lastFlyKey.current) {
-      lastFlyKey.current = key;
-      activeGoal.current = {
-        pos: [flyTarget[0] + 6.8, Math.max(4.6, flyTarget[1] + 2.8), flyTarget[2] + 6.8],
-        target: [flyTarget[0], Math.max(1.2, flyTarget[1] * 0.55), flyTarget[2]],
-      };
-    }
-  }, [flyTarget]);
+    return () => {
+      set({ environment: null });
+      envTarget.dispose();
+      pmrem.dispose();
+    };
+  }, [gl, set]);
 
-  useFrame((_, delta) => {
-    if (userDraggingRef.current) {
-      activeGoal.current = null;
-      return;
-    }
-    const goal = activeGoal.current;
-    const controls = controlsRef.current;
-    if (!goal || !controls) return;
+  return null;
+}
 
-    posVec.set(goal.pos[0], goal.pos[1], goal.pos[2]);
-    targetVec.set(goal.target[0], goal.target[1], goal.target[2]);
+function PerformanceTelemetry() {
+  const { gl } = useThree();
+  const frameCount = useRef(0);
+  const lastCheck = useRef(0);
 
-    const alpha = 1 - Math.exp(-delta * 6.0);
-    camera.position.lerp(posVec, alpha);
-    controls.target.lerp(targetVec, alpha);
-    controls.update();
-
-    if (
-      camera.position.distanceTo(posVec) < 0.06 &&
-      controls.target.distanceTo(targetVec) < 0.06
-    ) {
-      activeGoal.current = null;
+  useFrame((state) => {
+    frameCount.current += 1;
+    const elapsed = state.clock.elapsedTime;
+    if (lastCheck.current === 0) lastCheck.current = elapsed;
+    const dt = elapsed - lastCheck.current;
+    if (dt >= 0.5) {
+      const fps = Math.round(frameCount.current / dt);
+      frameCount.current = 0;
+      lastCheck.current = elapsed;
+      if (typeof window !== "undefined") {
+        (window as unknown as { __TOPOLOGY_METRICS__?: { drawCalls: number; fps: number } }).__TOPOLOGY_METRICS__ = {
+          drawCalls: gl.info.render.calls,
+          fps,
+        };
+      }
     }
   });
 
   return null;
 }
 
-function BathymetricTerrainShader({
+function cubicInOut(t: number): number {
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
+function CameraRig({
+  preset,
+  flyTarget,
   nodes,
-  selectedNode,
+  isDesktop,
+  controlsRef,
+  userDraggingRef,
 }: {
+  preset: CameraPreset;
+  flyTarget: [number, number, number] | null;
   nodes: PoolTopologyNode[];
-  selectedNode: PoolTopologyNode | null;
+  isDesktop: boolean;
+  controlsRef: React.RefObject<OrbitControlsImpl | null>;
+  userDraggingRef: React.MutableRefObject<boolean>;
 }) {
-  const geometry = useMemo(() => {
-    const geo = new THREE.PlaneGeometry(48, 48, 128, 128);
-    geo.rotateX(-Math.PI / 2);
-    return geo;
+  const { camera, size } = useThree();
+  const startPos = useMemo(() => new THREE.Vector3(), []);
+  const startTarget = useMemo(() => new THREE.Vector3(), []);
+  const goalPos = useMemo(() => new THREE.Vector3(), []);
+  const goalTarget = useMemo(() => new THREE.Vector3(), []);
+  const animState = useRef<{ active: boolean; elapsed: number; duration: number }>({
+    active: false,
+    elapsed: 0,
+    duration: 0.55,
+  });
+
+  const lastPreset = useRef<CameraPreset>(preset);
+  const lastFlyKey = useRef<string>("");
+  const initialized = useRef(false);
+
+  // Initial bounding-sphere fit
+  useEffect(() => {
+    if (initialized.current || nodes.length === 0) return;
+    initialized.current = true;
+    const fov = isDesktop ? LOOKDEV_CONFIG.desktopFovDeg : LOOKDEV_CONFIG.mobileFovDeg;
+    const aspect = size.width / Math.max(1, size.height);
+    const pose = computeBoundingCameraPose(nodes, fov, aspect, isDesktop);
+    camera.position.set(pose.pos[0], pose.pos[1], pose.pos[2]);
+    if (controlsRef.current) {
+      controlsRef.current.target.set(pose.target[0], pose.target[1], pose.target[2]);
+      controlsRef.current.update();
+    }
+  }, [nodes, isDesktop, size.width, size.height, camera, controlsRef]);
+
+  useEffect(() => {
+    if (lastPreset.current !== preset) {
+      lastPreset.current = preset;
+      const cfg = CAMERA_PRESETS[preset];
+      startPos.copy(camera.position);
+      if (controlsRef.current) startTarget.copy(controlsRef.current.target);
+      goalPos.set(cfg.pos[0], cfg.pos[1], cfg.pos[2]);
+      goalTarget.set(cfg.target[0], cfg.target[1], cfg.target[2]);
+      animState.current = { active: true, elapsed: 0, duration: 0.55 };
+    }
+  }, [preset, camera, controlsRef, startPos, startTarget, goalPos, goalTarget]);
+
+  useEffect(() => {
+    if (!flyTarget) return;
+    const key = flyTarget.join(",");
+    if (key !== lastFlyKey.current) {
+      lastFlyKey.current = key;
+      startPos.copy(camera.position);
+      if (controlsRef.current) startTarget.copy(controlsRef.current.target);
+      const offsetX = isDesktop ? -1.4 : 0;
+      goalPos.set(
+        flyTarget[0] + 7.2 + offsetX,
+        Math.max(4.4, flyTarget[1] + 2.4),
+        flyTarget[2] + 7.2
+      );
+      goalTarget.set(
+        flyTarget[0] + offsetX,
+        Math.max(0.8, flyTarget[1] * 0.52),
+        flyTarget[2]
+      );
+      animState.current = { active: true, elapsed: 0, duration: 0.55 };
+    }
+  }, [flyTarget, isDesktop, camera, controlsRef, startPos, startTarget, goalPos, goalTarget]);
+
+  useFrame((_, delta) => {
+    if (userDraggingRef.current) {
+      animState.current.active = false;
+      return;
+    }
+    const anim = animState.current;
+    const controls = controlsRef.current;
+    if (!anim.active || !controls) return;
+
+    anim.elapsed += delta;
+    const t = Math.min(1, anim.elapsed / anim.duration);
+    const eased = cubicInOut(t);
+
+    camera.position.lerpVectors(startPos, goalPos, eased);
+    controls.target.lerpVectors(startTarget, goalTarget, eased);
+    controls.update();
+
+    if (t >= 1) {
+      anim.active = false;
+    }
+  });
+
+  return null;
+}
+
+function RadarFloor({ selectedNode }: { selectedNode: PoolTopologyNode | null }) {
+  const geo = useMemo(() => {
+    const g = new THREE.PlaneGeometry(60, 60, 1, 1);
+    g.rotateX(-Math.PI / 2);
+    return g;
   }, []);
-
-  const materialRef = useRef<THREE.ShaderMaterial>(null);
-
+  const matRef = useRef<THREE.ShaderMaterial>(null);
   const uniforms = useMemo(
     () => ({
-      uPools: {
-        value: Array.from({ length: MAX_POOLS }, () => new THREE.Vector4(0, 0, 0, 0)),
-      },
-      uPoolCount: { value: 0 },
       uSelectedPos: { value: new THREE.Vector3(0, 0, 0) },
       uHasSelected: { value: 0 },
     }),
@@ -189,197 +466,318 @@ function BathymetricTerrainShader({
   );
 
   useFrame(() => {
-    const mat = materialRef.current;
-    if (!mat) return;
-    const count = Math.min(nodes.length, MAX_POOLS);
-    mat.uniforms.uPoolCount.value = count;
-    const arr = mat.uniforms.uPools.value as THREE.Vector4[];
-    for (let i = 0; i < count; i++) {
-      const n = nodes[i];
-      const normLiq = Math.min(1, Math.max(0, (n.stemHeight - 1.2) / 6.6));
-      arr[i].set(n.position[0], n.position[2], normLiq, n.velocityPulse);
-    }
+    const m = matRef.current;
+    if (!m) return;
     if (selectedNode) {
-      (mat.uniforms.uSelectedPos.value as THREE.Vector3).set(
+      (m.uniforms.uSelectedPos.value as THREE.Vector3).set(
         selectedNode.position[0],
         0,
         selectedNode.position[2]
       );
-      mat.uniforms.uHasSelected.value = 1;
+      m.uniforms.uHasSelected.value = 1;
     } else {
-      mat.uniforms.uHasSelected.value = 0;
+      m.uniforms.uHasSelected.value = 0;
+    }
+  });
+
+  useEffect(() => () => geo.dispose(), [geo]);
+
+  return (
+    <group>
+      <mesh geometry={geo} position={[0, 0, 0]}>
+        <shaderMaterial
+          ref={matRef}
+          vertexShader={FLOOR_VERTEX}
+          fragmentShader={FLOOR_FRAGMENT}
+          uniforms={uniforms}
+        />
+      </mesh>
+      {/* Subtle sector & risk ring labels (HTML, 0 draw calls) */}
+      {DEX_SECTORS.map((s) => (
+        <Html
+          key={s.id}
+          position={[Math.cos(s.centerAngle) * 13.8, 0.05, Math.sin(s.centerAngle) * 13.8]}
+          center
+          style={{ pointerEvents: "none" }}
+        >
+          <span className="whitespace-nowrap font-mono text-[9px] tracking-widest text-[#8A94A6]/55 uppercase">
+            {s.label}
+          </span>
+        </Html>
+      ))}
+    </group>
+  );
+}
+
+function SelectionReticle({ node }: { node: PoolTopologyNode | null }) {
+  const bracketGeo = useMemo(() => {
+    const g = new THREE.PlaneGeometry(2.3, 2.3, 1, 1);
+    g.rotateX(-Math.PI / 2);
+    return g;
+  }, []);
+  const beamGeo = useMemo(() => new THREE.CylinderGeometry(0.018, 0.018, 1, 8), []);
+  const bracketRef = useRef<THREE.Mesh>(null);
+  const bracketMatRef = useRef<THREE.ShaderMaterial>(null);
+  const beamMatRef = useRef<THREE.ShaderMaterial>(null);
+
+  const bracketUniforms = useMemo(
+    () => ({ uColor: { value: new THREE.Color("#38E8B0") } }),
+    []
+  );
+  const beamUniforms = useMemo(
+    () => ({
+      uColor: { value: new THREE.Color("#38E8B0") },
+      uBeamHeight: { value: 3.0 },
+    }),
+    []
+  );
+
+  const beamHeight = node ? Math.min(node.stemHeight + 0.9, 5.8) : 1;
+
+  useFrame((_, delta) => {
+    if (bracketRef.current) {
+      bracketRef.current.rotation.y += delta * 0.45;
+    }
+    if (node) {
+      if (bracketMatRef.current) {
+        (bracketMatRef.current.uniforms.uColor.value as THREE.Color).set(node.colorHex);
+      }
+      if (beamMatRef.current) {
+        (beamMatRef.current.uniforms.uColor.value as THREE.Color).set(node.colorHex);
+        beamMatRef.current.uniforms.uBeamHeight.value = beamHeight;
+      }
     }
   });
 
   useEffect(() => {
     return () => {
-      geometry.dispose();
+      bracketGeo.dispose();
+      beamGeo.dispose();
     };
-  }, [geometry]);
-
-  return (
-    <mesh geometry={geometry} position={[0, -0.02, 0]}>
-      <shaderMaterial
-        ref={materialRef}
-        vertexShader={BATHYMETRY_VERTEX}
-        fragmentShader={BATHYMETRY_FRAGMENT}
-        uniforms={uniforms}
-      />
-    </mesh>
-  );
-}
-
-function SelectedPylonBeacon({ node }: { node: PoolTopologyNode | null }) {
-  const reticleGeo = useMemo(() => new THREE.RingGeometry(0.95, 1.08, 32), []);
-  const beaconGeo = useMemo(() => new THREE.CylinderGeometry(0.015, 0.015, 13, 6), []);
-
-  useEffect(() => {
-    return () => {
-      reticleGeo.dispose();
-      beaconGeo.dispose();
-    };
-  }, [reticleGeo, beaconGeo]);
+  }, [bracketGeo, beamGeo]);
 
   if (!node) return null;
 
   return (
     <group position={[node.position[0], 0, node.position[2]]}>
-      <mesh
-        geometry={reticleGeo}
-        rotation={[-Math.PI / 2, 0, 0]}
-        position={[0, 0.06, 0]}
-      >
-        <meshBasicMaterial
-          color="#ECEFF4"
-          side={THREE.DoubleSide}
+      <mesh ref={bracketRef} geometry={bracketGeo} position={[0, 0.025, 0]}>
+        <shaderMaterial
+          ref={bracketMatRef}
+          vertexShader={RETICLE_VERTEX}
+          fragmentShader={RETICLE_FRAGMENT}
+          uniforms={bracketUniforms}
           transparent
-          opacity={0.85}
+          depthWrite={false}
         />
       </mesh>
-      <mesh geometry={beaconGeo} position={[0, 6.5, 0]}>
-        <meshBasicMaterial color={node.colorHex} transparent opacity={0.45} />
+      <mesh
+        geometry={beamGeo}
+        position={[0, beamHeight * 0.5, 0]}
+        scale={[1, beamHeight, 1]}
+      >
+        <shaderMaterial
+          ref={beamMatRef}
+          vertexShader={BEAM_VERTEX}
+          fragmentShader={BEAM_FRAGMENT}
+          uniforms={beamUniforms}
+          transparent
+          depthWrite={false}
+        />
       </mesh>
     </group>
   );
 }
 
-function MonolithicPoolPylons({
+function MonolithSwarm({
   nodes,
   selectedPoolId,
+  spotlightActive,
   hoveredIdx,
   onHoverIdx,
   onSelectPool,
 }: {
   nodes: PoolTopologyNode[];
   selectedPoolId: string | null;
+  spotlightActive: boolean;
   hoveredIdx: number | null;
   onHoverIdx: (idx: number | null) => void;
   onSelectPool: (pool: ScoredSolanaPool) => void;
 }) {
-  const columnRef = useRef<THREE.InstancedMesh>(null);
+  const chassisRef = useRef<THREE.InstancedMesh>(null);
   const apexRef = useRef<THREE.InstancedMesh>(null);
-  const baseRef = useRef<THREE.InstancedMesh>(null);
+  const ringRef = useRef<THREE.InstancedMesh>(null);
+  const anomalyRef = useRef<THREE.InstancedMesh>(null);
+
+  const chassisMatRef = useRef<THREE.ShaderMaterial>(null);
+  const ringMatRef = useRef<THREE.ShaderMaterial>(null);
+  const anomalyMatRef = useRef<THREE.ShaderMaterial>(null);
 
   const dummy = useMemo(() => new THREE.Object3D(), []);
   const colorObj = useMemo(() => new THREE.Color(), []);
-  const columnColor = useMemo(() => new THREE.Color(), []);
+  const spotlightMixRef = useRef(0);
 
-  const columnGeo = useMemo(() => new THREE.CylinderGeometry(0.62, 0.78, 1, 6), []);
-  const apexGeo = useMemo(() => new THREE.CylinderGeometry(0.68, 0.62, 0.14, 6), []);
-  const baseGeo = useMemo(() => new THREE.CylinderGeometry(1.02, 1.12, 0.06, 6), []);
+  // Geometries with baked per-instance attributes
+  const chassisGeo = useMemo(() => {
+    const g = new THREE.CylinderGeometry(0.86, 1.0, 1.0, 24);
+    g.setAttribute("aColor", new THREE.InstancedBufferAttribute(new Float32Array(MAX_POOLS * 3), 3));
+    g.setAttribute("aMeta", new THREE.InstancedBufferAttribute(new Float32Array(MAX_POOLS * 4), 4));
+    return g;
+  }, []);
 
-  const columnMat = useMemo(
-    () =>
-      new THREE.MeshStandardMaterial({
-        roughness: 0.45,
-        metalness: 0.55,
-      }),
-    []
-  );
+  const apexGeo = useMemo(() => new THREE.CylinderGeometry(0.92, 0.86, 0.09, 24), []);
+
+  const ringGeo = useMemo(() => {
+    const g = new THREE.PlaneGeometry(3.2, 3.2, 1, 1);
+    g.rotateX(-Math.PI / 2);
+    g.setAttribute("aColor", new THREE.InstancedBufferAttribute(new Float32Array(MAX_POOLS * 3), 3));
+    g.setAttribute("aMeta", new THREE.InstancedBufferAttribute(new Float32Array(MAX_POOLS * 4), 4));
+    return g;
+  }, []);
+
+  const anomalyGeo = useMemo(() => {
+    const g = new THREE.CylinderGeometry(1.22, 1.28, 1.0, 24, 1, true);
+    g.setAttribute("aColor", new THREE.InstancedBufferAttribute(new Float32Array(MAX_POOLS * 3), 3));
+    g.setAttribute("aMeta", new THREE.InstancedBufferAttribute(new Float32Array(MAX_POOLS * 4), 4));
+    return g;
+  }, []);
 
   const apexMat = useMemo(
-    () =>
-      new THREE.MeshBasicMaterial({
-        toneMapped: false,
-      }),
+    () => new THREE.MeshBasicMaterial({ toneMapped: false }),
     []
   );
 
-  const baseMat = useMemo(
-    () =>
-      new THREE.MeshStandardMaterial({
-        color: "#151A22",
-        roughness: 0.75,
-        metalness: 0.3,
-      }),
+  const chassisUniforms = useMemo(
+    () => ({ uTime: { value: 0 }, uSpotlightMix: { value: 0 } }),
+    []
+  );
+  const ringUniforms = useMemo(
+    () => ({ uSpotlightMix: { value: 0 } }),
+    []
+  );
+  const anomalyUniforms = useMemo(
+    () => ({ uTime: { value: 0 } }),
     []
   );
 
   useEffect(() => {
     return () => {
-      columnGeo.dispose();
+      chassisGeo.dispose();
       apexGeo.dispose();
-      baseGeo.dispose();
-      columnMat.dispose();
+      ringGeo.dispose();
+      anomalyGeo.dispose();
       apexMat.dispose();
-      baseMat.dispose();
     };
-  }, [columnGeo, apexGeo, baseGeo, columnMat, apexMat, baseMat]);
+  }, [chassisGeo, apexGeo, ringGeo, anomalyGeo, apexMat]);
+
+  useFrame((state, delta) => {
+    const targetMix = spotlightActive ? 1 : 0;
+    spotlightMixRef.current += (targetMix - spotlightMixRef.current) * Math.min(1, delta * 8.0);
+    const t = state.clock.elapsedTime;
+
+    if (chassisMatRef.current) {
+      chassisMatRef.current.uniforms.uTime.value = t;
+      chassisMatRef.current.uniforms.uSpotlightMix.value = spotlightMixRef.current;
+    }
+    if (ringMatRef.current) {
+      ringMatRef.current.uniforms.uSpotlightMix.value = spotlightMixRef.current;
+    }
+    if (anomalyMatRef.current) {
+      anomalyMatRef.current.uniforms.uTime.value = t;
+    }
+  });
 
   useEffect(() => {
-    const colMesh = columnRef.current;
-    const apexMesh = apexRef.current;
-    const baseMesh = baseRef.current;
-    if (!colMesh || !apexMesh || !baseMesh) return;
+    const chMesh = chassisRef.current;
+    const apMesh = apexRef.current;
+    const rgMesh = ringRef.current;
+    const anMesh = anomalyRef.current;
+    if (!chMesh || !apMesh || !rgMesh || !anMesh) return;
 
     const count = Math.min(nodes.length, MAX_POOLS);
-    colMesh.count = count;
-    apexMesh.count = count;
-    baseMesh.count = count;
+    chMesh.count = count;
+    apMesh.count = count;
+    rgMesh.count = count;
+    anMesh.count = count;
+
+    const chColorAttr = chassisGeo.getAttribute("aColor") as THREE.InstancedBufferAttribute;
+    const chMetaAttr = chassisGeo.getAttribute("aMeta") as THREE.InstancedBufferAttribute;
+    const rgColorAttr = ringGeo.getAttribute("aColor") as THREE.InstancedBufferAttribute;
+    const rgMetaAttr = ringGeo.getAttribute("aMeta") as THREE.InstancedBufferAttribute;
+    const anColorAttr = anomalyGeo.getAttribute("aColor") as THREE.InstancedBufferAttribute;
+    const anMetaAttr = anomalyGeo.getAttribute("aMeta") as THREE.InstancedBufferAttribute;
 
     for (let i = 0; i < count; i++) {
       const n = nodes[i];
       const isSelected = n.pool.id === selectedPoolId;
-      const isDimmed = hoveredIdx !== null && hoveredIdx !== i && !isSelected;
+      const isTrap = n.anomalyType === 1;
+      const scaleYFactor = spotlightActive && !isTrap ? 0.65 : 1.0;
+      const h = n.stemHeight * scaleYFactor;
 
-      const widthScale = 0.28 + n.velocityPulse * 0.34;
-      const height = n.stemHeight;
-
-      dummy.position.set(n.position[0], height * 0.5, n.position[2]);
+      dummy.position.set(n.position[0], h * 0.5, n.position[2]);
       dummy.rotation.set(0, 0, 0);
-      dummy.scale.set(widthScale, height, widthScale);
+      dummy.scale.set(n.radius, h, n.radius);
       dummy.updateMatrix();
-      colMesh.setMatrixAt(i, dummy.matrix);
+      chMesh.setMatrixAt(i, dummy.matrix);
 
-      dummy.position.set(n.position[0], height + 0.07, n.position[2]);
-      dummy.scale.set(widthScale, 1, widthScale);
+      dummy.position.set(n.position[0], h + 0.06, n.position[2]);
+      dummy.scale.set(n.radius, 1, n.radius);
       dummy.updateMatrix();
-      apexMesh.setMatrixAt(i, dummy.matrix);
+      apMesh.setMatrixAt(i, dummy.matrix);
 
-      dummy.position.set(n.position[0], 0.03, n.position[2]);
-      dummy.scale.set(widthScale, 1, widthScale);
+      dummy.position.set(n.position[0], 0.015, n.position[2]);
+      dummy.scale.set(n.radius, 1, n.radius);
       dummy.updateMatrix();
-      baseMesh.setMatrixAt(i, dummy.matrix);
+      rgMesh.setMatrixAt(i, dummy.matrix);
+
+      if (n.anomalyType > 0 && (!spotlightActive || isTrap)) {
+        dummy.position.set(n.position[0], h * 0.5, n.position[2]);
+        dummy.scale.set(n.radius, h, n.radius);
+      } else {
+        dummy.position.set(n.position[0], -10, n.position[2]);
+        dummy.scale.set(0, 0, 0);
+      }
+      dummy.updateMatrix();
+      anMesh.setMatrixAt(i, dummy.matrix);
 
       colorObj.set(n.colorHex);
-      if (isDimmed) {
-        colorObj.multiplyScalar(0.38);
+      chColorAttr.setXYZ(i, colorObj.r, colorObj.g, colorObj.b);
+      rgColorAttr.setXYZ(i, colorObj.r, colorObj.g, colorObj.b);
+      anColorAttr.setXYZ(i, colorObj.r, colorObj.g, colorObj.b);
+
+      chMetaAttr.setXYZW(i, n.healthNorm, n.velocityPulse, n.orderFlowSign, n.anomalyType);
+      rgMetaAttr.setXYZW(i, n.healthNorm, n.velocityPulse, n.orderFlowSign, n.anomalyType);
+      anMetaAttr.setXYZW(i, n.healthNorm, n.velocityPulse, n.orderFlowSign, n.anomalyType);
+
+      if (spotlightActive && !isTrap) {
+        colorObj.multiplyScalar(0.22);
       } else if (isSelected || hoveredIdx === i) {
         colorObj.offsetHSL(0, 0, 0.08);
       }
-      apexMesh.setColorAt(i, colorObj);
-
-      columnColor.set("#161B24").lerp(colorObj, isSelected ? 0.45 : 0.22);
-      if (isDimmed) columnColor.multiplyScalar(0.45);
-      colMesh.setColorAt(i, columnColor);
+      apMesh.setColorAt(i, colorObj);
     }
 
-    colMesh.instanceMatrix.needsUpdate = true;
-    apexMesh.instanceMatrix.needsUpdate = true;
-    baseMesh.instanceMatrix.needsUpdate = true;
-    if (colMesh.instanceColor) colMesh.instanceColor.needsUpdate = true;
-    if (apexMesh.instanceColor) apexMesh.instanceColor.needsUpdate = true;
-  }, [nodes, selectedPoolId, hoveredIdx, dummy, colorObj, columnColor]);
+    chMesh.instanceMatrix.needsUpdate = true;
+    apMesh.instanceMatrix.needsUpdate = true;
+    rgMesh.instanceMatrix.needsUpdate = true;
+    anMesh.instanceMatrix.needsUpdate = true;
+    if (apMesh.instanceColor) apMesh.instanceColor.needsUpdate = true;
+    chColorAttr.needsUpdate = true;
+    chMetaAttr.needsUpdate = true;
+    rgColorAttr.needsUpdate = true;
+    rgMetaAttr.needsUpdate = true;
+    anColorAttr.needsUpdate = true;
+    anMetaAttr.needsUpdate = true;
+  }, [
+    nodes,
+    selectedPoolId,
+    spotlightActive,
+    hoveredIdx,
+    dummy,
+    colorObj,
+    chassisGeo,
+    ringGeo,
+    anomalyGeo,
+  ]);
 
   const handleClick = (e: ThreeEvent<MouseEvent>) => {
     e.stopPropagation();
@@ -401,18 +799,33 @@ function MonolithicPoolPylons({
     onHoverIdx(null);
   };
 
-  const hoveredNode = hoveredIdx !== null ? nodes[hoveredIdx] ?? null : null;
+  const hoveredNode =
+    hoveredIdx !== null &&
+    nodes[hoveredIdx] &&
+    nodes[hoveredIdx].pool.id !== selectedPoolId
+      ? nodes[hoveredIdx]
+      : null;
 
   return (
     <group>
+      {/* 1. Monolith Chassis */}
       <instancedMesh
-        ref={columnRef}
-        args={[columnGeo, columnMat, MAX_POOLS]}
+        ref={chassisRef}
+        args={[chassisGeo, undefined, MAX_POOLS]}
         frustumCulled={false}
         onClick={handleClick}
         onPointerOver={handlePointerOver}
         onPointerOut={handlePointerOut}
-      />
+      >
+        <shaderMaterial
+          ref={chassisMatRef}
+          vertexShader={MONOLITH_VERTEX}
+          fragmentShader={MONOLITH_FRAGMENT}
+          uniforms={chassisUniforms}
+        />
+      </instancedMesh>
+
+      {/* 2. Apex Collar */}
       <instancedMesh
         ref={apexRef}
         args={[apexGeo, apexMat, MAX_POOLS]}
@@ -421,27 +834,59 @@ function MonolithicPoolPylons({
         onPointerOver={handlePointerOver}
         onPointerOut={handlePointerOut}
       />
-      <instancedMesh
-        ref={baseRef}
-        args={[baseGeo, baseMat, MAX_POOLS]}
-        frustumCulled={false}
-      />
 
+      {/* 3. Base Telemetry Ring */}
+      <instancedMesh
+        ref={ringRef}
+        args={[ringGeo, undefined, MAX_POOLS]}
+        frustumCulled={false}
+      >
+        <shaderMaterial
+          ref={ringMatRef}
+          vertexShader={TELEMETRY_RING_VERTEX}
+          fragmentShader={TELEMETRY_RING_FRAGMENT}
+          uniforms={ringUniforms}
+          transparent
+          depthWrite={false}
+        />
+      </instancedMesh>
+
+      {/* 4. Anomaly Shell */}
+      <instancedMesh
+        ref={anomalyRef}
+        args={[anomalyGeo, undefined, MAX_POOLS]}
+        frustumCulled={false}
+      >
+        <shaderMaterial
+          ref={anomalyMatRef}
+          vertexShader={ANOMALY_SHELL_VERTEX}
+          fragmentShader={ANOMALY_SHELL_FRAGMENT}
+          uniforms={anomalyUniforms}
+          transparent
+          depthWrite={false}
+          side={THREE.DoubleSide}
+        />
+      </instancedMesh>
+
+      {/* Hover Crosshair Tooltip (unselected monoliths only) */}
       {hoveredNode && (
         <Html
           position={[
             hoveredNode.position[0],
-            hoveredNode.stemHeight + 0.65,
+            hoveredNode.stemHeight + 0.55,
             hoveredNode.position[2],
           ]}
           center
           style={{ pointerEvents: "none" }}
         >
-          <div className="whitespace-nowrap rounded-[2px] border border-[#1C2127] bg-[#0A0C0E]/95 px-2.5 py-1.5 font-mono text-[11px] text-[#ECEFF4] shadow-xl tabular-nums">
+          <div className="whitespace-nowrap rounded-[2px] border border-[#1C2127] bg-[#0A0C0E]/95 px-2.5 py-1.5 font-mono text-[10px] text-[#ECEFF4] shadow-xl tabular-nums">
             <div className="flex items-center gap-2">
               <span className="font-semibold">{hoveredNode.pool.name}</span>
+              <span className="text-[#8A94A6]">
+                {formatDexName(hoveredNode.pool.dex)}
+              </span>
               <span
-                className="rounded-[2px] px-1 py-0.5 text-[10px] font-semibold uppercase"
+                className="rounded-[2px] px-1 py-0.5 font-semibold"
                 style={{
                   backgroundColor: `${RISK_BAND_COLORS[hoveredNode.pool.riskBand]}22`,
                   color: RISK_BAND_COLORS[hoveredNode.pool.riskBand],
@@ -450,14 +895,146 @@ function MonolithicPoolPylons({
                 {hoveredNode.pool.survivalScore}
               </span>
             </div>
-            <div className="mt-0.5 text-[10px] text-[#8A94A6]">
-              TVL ${Math.round(hoveredNode.pool.liquidityUsd).toLocaleString("en-US")} ·{" "}
-              {hoveredNode.pool.botWashTag}
+            <div className="mt-0.5 text-[#8A94A6]">
+              TVL ${Math.round(hoveredNode.pool.liquidityUsd).toLocaleString("en-US")} · Clip $
+              {hoveredNode.pool.avgClipUsd.toFixed(2)}
             </div>
           </div>
         </Html>
       )}
     </group>
+  );
+}
+
+/**
+ * Projects capped smart 3D callout pins (5 desktop / 3 mobile) with 2D AABB collision declutter.
+ */
+function ProjectedCalloutsOverlay({
+  nodes,
+  selectedPoolId,
+  isDesktop,
+  onSelectPool,
+}: {
+  nodes: PoolTopologyNode[];
+  selectedPoolId: string | null;
+  isDesktop: boolean;
+  onSelectPool: (pool: ScoredSolanaPool) => void;
+}) {
+  const { camera, size } = useThree();
+  const maxPins = isDesktop ? 5 : 3;
+
+  const priorityNodes = useMemo(() => {
+    const picked: PoolTopologyNode[] = [];
+    const seen = new Set<string>();
+    const selected = nodes.find((n) => n.pool.id === selectedPoolId);
+    if (selected) {
+      picked.push(selected);
+      seen.add(selected.pool.id);
+    }
+    const traps = nodes.filter(
+      (n) => !seen.has(n.pool.id) && n.pool.divergenceSignal === "STEALTH_DISTRIBUTION"
+    );
+    for (const t of traps) {
+      if (picked.length >= maxPins) break;
+      picked.push(t);
+      seen.add(t.pool.id);
+    }
+    const remaining = [...nodes]
+      .filter((n) => !seen.has(n.pool.id))
+      .sort((a, b) => b.pool.liquidityUsd - a.pool.liquidityUsd);
+    for (const r of remaining) {
+      if (picked.length >= maxPins) break;
+      picked.push(r);
+      seen.add(r.pool.id);
+    }
+    return picked;
+  }, [nodes, selectedPoolId, maxPins]);
+
+  const pinRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const projVec = useMemo(() => new THREE.Vector3(), []);
+
+  useFrame(() => {
+    const boxes: Array<{ x: number; y: number; w: number; h: number }> = [];
+    const boxW = 128;
+    const boxH = 26;
+
+    for (let i = 0; i < priorityNodes.length; i++) {
+      const el = pinRefs.current[i];
+      if (!el) continue;
+      const n = priorityNodes[i];
+      projVec.set(n.position[0], n.stemHeight + 0.35, n.position[2]);
+      projVec.project(camera);
+
+      if (projVec.z > 1) {
+        el.style.opacity = "0";
+        continue;
+      }
+
+      const sx = (projVec.x * 0.5 + 0.5) * size.width;
+      const sy = (-projVec.y * 0.5 + 0.5) * size.height - 16;
+
+      if (sx < 16 || sx > size.width - 16 || sy < 86 || sy > size.height - 140) {
+        el.style.opacity = "0";
+        continue;
+      }
+
+      const candidate = { x: sx - boxW * 0.5, y: sy - boxH, w: boxW, h: boxH };
+      const collides = boxes.some(
+        (b) =>
+          candidate.x < b.x + b.w + 6 &&
+          candidate.x + candidate.w + 6 > b.x &&
+          candidate.y < b.y + b.h + 4 &&
+          candidate.y + candidate.h + 4 > b.y
+      );
+
+      if (collides) {
+        el.style.opacity = "0";
+        continue;
+      }
+
+      boxes.push(candidate);
+      el.style.opacity = "1";
+      el.style.transform = `translate3d(${Math.round(sx)}px, ${Math.round(sy)}px, 0) translate(-50%, -100%)`;
+    }
+  });
+
+  return (
+    <Html fullscreen style={{ pointerEvents: "none" }}>
+      <div className="pointer-events-none relative h-full w-full overflow-hidden">
+        {priorityNodes.map((n, idx) => {
+          const isSel = n.pool.id === selectedPoolId;
+          const color = RISK_BAND_COLORS[n.pool.riskBand];
+          return (
+            <button
+              key={n.pool.id}
+              ref={(el) => {
+                pinRefs.current[idx] = el;
+              }}
+              type="button"
+              onClick={() => onSelectPool(n.pool)}
+              style={{ opacity: 0, borderColor: isSel ? color : "#1C2127" }}
+              className="pointer-events-auto absolute top-0 left-0 flex flex-col items-center transition-opacity duration-150"
+            >
+              <span
+                style={{ borderColor: isSel ? color : "#1C2127" }}
+                className="flex items-center gap-1.5 rounded-[2px] border bg-[#0A0C0E]/92 px-1.5 py-0.5 font-mono text-[10px] text-[#ECEFF4] shadow-lg tabular-nums"
+              >
+                <span
+                  className="h-1.5 w-1.5 rounded-[1px]"
+                  style={{ backgroundColor: color }}
+                />
+                <span className="font-semibold">{n.pool.name}</span>
+                <span style={{ color }}>{n.pool.survivalScore}</span>
+              </span>
+              <span
+                className="h-3 w-px"
+                style={{ backgroundColor: isSel ? color : "#293c53" }}
+              />
+            </button>
+          );
+        })}
+      </div>
+    </Html>
   );
 }
 
@@ -490,7 +1067,7 @@ function WebGLFallbackTable({
   onSelectPool: (pool: ScoredSolanaPool) => void;
 }) {
   return (
-    <div className="flex h-full w-full items-center justify-center bg-[#060709] p-6 pt-36 pb-24">
+    <div className="flex h-full w-full items-center justify-center bg-[#050709] p-6 pt-32 pb-24">
       <div className="max-h-full w-full max-w-4xl overflow-auto rounded-[2px] border border-[#1C2127] bg-[#0A0C0E]">
         <div className="border-b border-[#1C2127] px-4 py-2 font-mono text-xs text-[#8A94A6] uppercase">
           2D Terminal Fallback (WebGL Context Unavailable)
@@ -500,9 +1077,8 @@ function WebGLFallbackTable({
             <tr>
               <th className="px-4 py-2">Pool</th>
               <th className="px-4 py-2">DEX</th>
-              <th className="px-4 py-2">Liquidity</th>
-              <th className="px-4 py-2">24h Vol</th>
-              <th className="px-4 py-2">Flow</th>
+              <th className="px-4 py-2">TVL</th>
+              <th className="px-4 py-2">Avg Clip</th>
               <th className="px-4 py-2">Score</th>
             </tr>
           </thead>
@@ -514,10 +1090,9 @@ function WebGLFallbackTable({
                 className="cursor-pointer border-b border-[#1C2127]/60 hover:bg-[#11151B]"
               >
                 <td className="px-4 py-2 font-semibold text-[#ECEFF4]">{p.name}</td>
-                <td className="px-4 py-2 text-[#8A94A6] uppercase">{p.dex}</td>
+                <td className="px-4 py-2 text-[#8A94A6]">{formatDexName(p.dex)}</td>
                 <td className="px-4 py-2">${Math.round(p.liquidityUsd).toLocaleString("en-US")}</td>
-                <td className="px-4 py-2">${Math.round(p.volume24hUsd).toLocaleString("en-US")}</td>
-                <td className="px-4 py-2 text-[#8A94A6]">{p.botWashTag}</td>
+                <td className="px-4 py-2">${p.avgClipUsd.toFixed(2)}</td>
                 <td
                   className="px-4 py-2 font-semibold"
                   style={{ color: RISK_BAND_COLORS[p.riskBand] }}
@@ -536,19 +1111,21 @@ function WebGLFallbackTable({
 export function SolanaTopologyCanvas({
   pools,
   selectedPoolId,
+  spotlightActive = false,
   onSelectPool,
   cameraPreset,
   flyTarget,
 }: {
   pools: ScoredSolanaPool[];
   selectedPoolId: string | null;
+  spotlightActive?: boolean;
   onSelectPool: (pool: ScoredSolanaPool) => void;
   cameraPreset: CameraPreset;
   flyTarget: [number, number, number] | null;
 }) {
   const nodes = useMemo(() => computePoolTopologyLayout(pools), [pools]);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
-  const [isMobile, setIsMobile] = useState(false);
+  const [isDesktop, setIsDesktop] = useState(true);
   const [contextLost, setContextLost] = useState(false);
   const controlsRef = useRef<OrbitControlsImpl | null>(null);
   const userDraggingRef = useRef(false);
@@ -559,7 +1136,7 @@ export function SolanaTopologyCanvas({
   );
 
   useEffect(() => {
-    const updateSize = () => setIsMobile(window.innerWidth < 640);
+    const updateSize = () => setIsDesktop(window.innerWidth >= 1024);
     updateSize();
     window.addEventListener("resize", updateSize);
     return () => window.removeEventListener("resize", updateSize);
@@ -579,7 +1156,7 @@ export function SolanaTopologyCanvas({
           antialias: true,
           powerPreference: "high-performance",
           toneMapping: THREE.ACESFilmicToneMapping,
-          toneMappingExposure: 1.0,
+          toneMappingExposure: LOOKDEV_CONFIG.toneMappingExposure,
         }}
         onCreated={({ gl }) => {
           gl.domElement.addEventListener("webglcontextlost", (e) => {
@@ -592,29 +1169,37 @@ export function SolanaTopologyCanvas({
         <PerspectiveCamera
           makeDefault
           position={CAMERA_PRESETS.orbit.pos}
-          fov={isMobile ? 58 : 45}
+          fov={isDesktop ? LOOKDEV_CONFIG.desktopFovDeg : LOOKDEV_CONFIG.mobileFovDeg}
           near={0.1}
           far={120}
         />
-        <color attach="background" args={["#060709"]} />
-        <fogExp2 attach="fog" args={["#060709", 0.022]} />
-        <ambientLight intensity={0.55} />
-        <directionalLight position={[12, 20, 10]} intensity={1.3} color="#ECEFF4" />
-        <directionalLight position={[-12, 8, -10]} intensity={0.45} color="#38E8B0" />
+        <color attach="background" args={[LOOKDEV_CONFIG.voidHex]} />
+        <fogExp2 attach="fog" args={[LOOKDEV_CONFIG.voidHex, 0.022]} />
+        <StudioEnvironmentIBL />
+        <PerformanceTelemetry />
 
-        <BathymetricTerrainShader nodes={nodes} selectedNode={selectedNode} />
-        <SelectedPylonBeacon node={selectedNode} />
-        <MonolithicPoolPylons
+        <RadarFloor selectedNode={selectedNode} />
+        <SelectionReticle node={selectedNode} />
+        <MonolithSwarm
           nodes={nodes}
           selectedPoolId={selectedPoolId}
+          spotlightActive={spotlightActive}
           hoveredIdx={hoveredIdx}
           onHoverIdx={setHoveredIdx}
+          onSelectPool={onSelectPool}
+        />
+        <ProjectedCalloutsOverlay
+          nodes={nodes}
+          selectedPoolId={selectedPoolId}
+          isDesktop={isDesktop}
           onSelectPool={onSelectPool}
         />
 
         <CameraRig
           preset={cameraPreset}
           flyTarget={flyTarget}
+          nodes={nodes}
+          isDesktop={isDesktop}
           controlsRef={controlsRef}
           userDraggingRef={userDraggingRef}
         />
@@ -622,9 +1207,9 @@ export function SolanaTopologyCanvas({
           ref={controlsRef}
           enableDamping
           dampingFactor={0.07}
-          minDistance={5.5}
-          maxDistance={32}
-          maxPolarAngle={Math.PI * 0.46}
+          minDistance={LOOKDEV_CONFIG.minDistance}
+          maxDistance={LOOKDEV_CONFIG.maxDistance}
+          maxPolarAngle={LOOKDEV_CONFIG.maxPolarAngle}
           onStart={() => {
             userDraggingRef.current = true;
           }}
