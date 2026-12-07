@@ -298,23 +298,22 @@ const BEAM_FRAGMENT = /* glsl */ `
 
 function StudioEnvironmentIBL() {
   const gl = useThree((s) => s.gl);
-  const set = useThree((s) => s.set);
-
-  useEffect(() => {
+  const envTarget = useMemo(() => {
     const pmrem = new THREE.PMREMGenerator(gl);
     const room = new RoomEnvironment();
-    const envTarget = pmrem.fromScene(room, 0.04);
-    set({ environment: envTarget.texture });
+    const target = pmrem.fromScene(room, 0.04);
     room.dispose();
+    pmrem.dispose();
+    return target;
+  }, [gl]);
 
+  useEffect(() => {
     return () => {
-      set({ environment: null });
       envTarget.dispose();
-      pmrem.dispose();
     };
-  }, [gl, set]);
+  }, [envTarget]);
 
-  return null;
+  return <primitive object={envTarget.texture} attach="environment" />;
 }
 
 function PerformanceTelemetry() {

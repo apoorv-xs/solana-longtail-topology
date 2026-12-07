@@ -13,9 +13,31 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
+  metadataBase: new URL(process.env.NEXT_PUBLIC_APP_URL ?? "https://solana-topology.vercel.app"),
   title: "Solana Long-Tail Liquidity & Survival Topology",
   description:
-    "Interactive 3D spatial intelligence for Solana long-tail DEX pool liquidity depth, velocity, and survival risk.",
+    "Institutional 3D spatial intelligence for Solana DEX pool liquidity depth, bot-wash inflation, stealth distribution traps, and market regime telemetry.",
+  openGraph: {
+    title: "Solana Long-Tail Liquidity & Survival Topology",
+    description:
+      "60 FPS 3D spatial radar exposing Solana DEX bot-wash inflation, stealth distribution traps, and liquidity survival scores.",
+    type: "website",
+    images: [
+      {
+        url: "/og-topology.png",
+        width: 1280,
+        height: 800,
+        alt: "Solana Long-Tail Liquidity & Survival Topology 3D Radar",
+      },
+    ],
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: "Solana Long-Tail Liquidity & Survival Topology",
+    description:
+      "60 FPS 3D spatial radar exposing Solana DEX bot-wash inflation, stealth distribution traps, and liquidity survival scores.",
+    images: ["/og-topology.png"],
+  },
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
