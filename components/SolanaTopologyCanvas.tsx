@@ -342,107 +342,321 @@ function PerformanceTelemetry() {
   return null;
 }
 
-function cubicInOut(t: number): number {
-  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+// Module-level scratch objects (zero per-frame allocations in useFrame)
+const _camOffset = new THREE.Vector3();
+const _startTarget = new THREE.Vector3();
+const _goalTarget = new THREE.Vector3();
+const _curTarget = new THREE.Vector3();
+const _startSph = new THREE.Spherical();
+const _goalSph = new THREE.Spherical();
+const _curSph = new THREE.Spherical();
+
+function cubicOut(t: number): number {
+  return 1 - Math.pow(1 - t, 3);
+}
+
+function shortestAngleDelta(fromRad: number, toRad: number): number {
+  const diff = toRad - fromRad;
+  return Math.atan2(Math.sin(diff), Math.cos(diff));
 }
 
 function CameraRig({
   preset,
   flyTarget,
+  spotlightActive,
+  tourActive,
+  hoveredIdx,
   nodes,
   isDesktop,
   controlsRef,
   userDraggingRef,
+  lastInteractionRef,
+  pointerNormRef,
 }: {
   preset: CameraPreset;
   flyTarget: [number, number, number] | null;
+  spotlightActive: boolean;
+  tourActive: boolean;
+  hoveredIdx: number | null;
   nodes: PoolTopologyNode[];
   isDesktop: boolean;
   controlsRef: React.RefObject<OrbitControlsImpl | null>;
   userDraggingRef: React.MutableRefObject<boolean>;
+  lastInteractionRef: React.MutableRefObject<number>;
+  pointerNormRef: React.MutableRefObject<{ x: number; y: number }>;
 }) {
   const { camera, size } = useThree();
-  const startPos = useMemo(() => new THREE.Vector3(), []);
-  const startTarget = useMemo(() => new THREE.Vector3(), []);
-  const goalPos = useMemo(() => new THREE.Vector3(), []);
-  const goalTarget = useMemo(() => new THREE.Vector3(), []);
-  const animState = useRef<{ active: boolean; elapsed: number; duration: number }>({
+  const animRef = useRef<{
+    active: boolean;
+    elapsed: number;
+    duration: number;
+    liftRad: number;
+    startRadius: number;
+    startPhi: number;
+    startTheta: number;
+    goalRadius: number;
+    goalPhi: number;
+    goalTheta: number;
+    startTarget: [number, number, number];
+    goalTarget: [number, number, number];
+  }>({
     active: false,
     elapsed: 0,
-    duration: 0.55,
+    duration: 0.75,
+    liftRad: -0.08,
+    startRadius: 18,
+    startPhi: 1.0,
+    startTheta: 0.78,
+    goalRadius: 18,
+    goalPhi: 1.0,
+    goalTheta: 0.78,
+    startTarget: [0, 1.4, 0],
+    goalTarget: [0, 1.4, 0],
   });
 
   const lastPreset = useRef<CameraPreset>(preset);
   const lastFlyKey = useRef<string>("");
+  const lastSpotlight = useRef<boolean>(spotlightActive);
   const initialized = useRef(false);
+  const currentFovRef = useRef<number>(
+    isDesktop ? LOOKDEV_CONFIG.desktopFovDeg : LOOKDEV_CONFIG.mobileFovDeg
+  );
 
-  // Initial bounding-sphere fit
+  const startSphericalTransition = useMemo(
+    () =>
+      (
+        nextPos: [number, number, number],
+        nextTarget: [number, number, number],
+        duration: number,
+        liftRad = -0.08
+      ) => {
+        const curTgt = controlsRef.current
+          ? controlsRef.current.target
+          : _curTarget.set(0, 1.4, 0);
+        _camOffset.copy(camera.position).sub(curTgt);
+        _startSph.setFromVector3(_camOffset);
+
+        _goalTarget.set(nextTarget[0], nextTarget[1], nextTarget[2]);
+        _camOffset.set(nextPos[0], nextPos[1], nextPos[2]).sub(_goalTarget);
+        _goalSph.setFromVector3(_camOffset);
+
+        animRef.current = {
+          active: true,
+          elapsed: 0,
+          duration,
+          liftRad,
+          startRadius: Math.max(2, _startSph.radius),
+          startPhi: _startSph.phi,
+          startTheta: _startSph.theta,
+          goalRadius: Math.max(2, _goalSph.radius),
+          goalPhi: _goalSph.phi,
+          goalTheta: _goalSph.theta,
+          startTarget: [curTgt.x, curTgt.y, curTgt.z],
+          goalTarget: nextTarget,
+        };
+      },
+    [camera, controlsRef]
+  );
+
+  // 1.4s Opening Arrival Sweep on initial mount (1·ORBIT)
   useEffect(() => {
     if (initialized.current || nodes.length === 0) return;
     initialized.current = true;
-    const fov = isDesktop ? LOOKDEV_CONFIG.desktopFovDeg : LOOKDEV_CONFIG.mobileFovDeg;
+    const baseFov = isDesktop
+      ? LOOKDEV_CONFIG.desktopFovDeg
+      : LOOKDEV_CONFIG.mobileFovDeg;
+    currentFovRef.current = baseFov;
+
     const aspect = size.width / Math.max(1, size.height);
-    const pose = computeBoundingCameraPose(nodes, fov, aspect, isDesktop);
-    camera.position.set(pose.pos[0], pose.pos[1], pose.pos[2]);
+    const pose = computeBoundingCameraPose(nodes, baseFov, aspect, isDesktop);
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    if (reducedMotion) {
+      camera.position.set(pose.pos[0], pose.pos[1], pose.pos[2]);
+      if (controlsRef.current) {
+        controlsRef.current.target.set(pose.target[0], pose.target[1], pose.target[2]);
+        controlsRef.current.update();
+      }
+      return;
+    }
+
+    _goalTarget.set(pose.target[0], pose.target[1], pose.target[2]);
+    _camOffset.set(pose.pos[0], pose.pos[1], pose.pos[2]).sub(_goalTarget);
+    _goalSph.setFromVector3(_camOffset);
+
+    const sweepRadius = _goalSph.radius * 1.35;
+    const sweepTheta = _goalSph.theta + (18 * Math.PI) / 180;
+    const sweepPhi = Math.max(0.25, _goalSph.phi - 0.08);
+    _curSph.set(sweepRadius, sweepPhi, sweepTheta);
+    _camOffset.setFromSpherical(_curSph).add(_goalTarget);
+    camera.position.copy(_camOffset);
     if (controlsRef.current) {
-      controlsRef.current.target.set(pose.target[0], pose.target[1], pose.target[2]);
+      controlsRef.current.target.copy(_goalTarget);
       controlsRef.current.update();
     }
+
+    animRef.current = {
+      active: true,
+      elapsed: 0,
+      duration: 1.4,
+      liftRad: -0.04,
+      startRadius: sweepRadius,
+      startPhi: sweepPhi,
+      startTheta: sweepTheta,
+      goalRadius: _goalSph.radius,
+      goalPhi: _goalSph.phi,
+      goalTheta: _goalSph.theta,
+      startTarget: pose.target,
+      goalTarget: pose.target,
+    };
   }, [nodes, isDesktop, size.width, size.height, camera, controlsRef]);
 
+  // Preset transitions (~750ms spherical arc)
   useEffect(() => {
     if (lastPreset.current !== preset) {
       lastPreset.current = preset;
       const cfg = CAMERA_PRESETS[preset];
-      startPos.copy(camera.position);
-      if (controlsRef.current) startTarget.copy(controlsRef.current.target);
-      goalPos.set(cfg.pos[0], cfg.pos[1], cfg.pos[2]);
-      goalTarget.set(cfg.target[0], cfg.target[1], cfg.target[2]);
-      animState.current = { active: true, elapsed: 0, duration: 0.55 };
+      startSphericalTransition(cfg.pos, cfg.target, 0.75, preset === "top" ? -0.03 : -0.09);
     }
-  }, [preset, camera, controlsRef, startPos, startTarget, goalPos, goalTarget]);
+  }, [preset, startSphericalTransition]);
 
+  // Spotlight Mode hero swoop (three-quarter low angle + +14% desktop right offset)
+  useEffect(() => {
+    if (lastSpotlight.current === spotlightActive) return;
+    lastSpotlight.current = spotlightActive;
+    if (spotlightActive) {
+      const traps = nodes.filter((n) => n.anomalyType === 1);
+      if (traps.length > 0) {
+        let cx = 0;
+        let cz = 0;
+        let cy = 0;
+        for (const t of traps) {
+          cx += t.position[0];
+          cz += t.position[2];
+          cy += t.stemHeight;
+        }
+        cx /= traps.length;
+        cz /= traps.length;
+        cy = Math.max(0.9, (cy / traps.length) * 0.45);
+        const offsetX = isDesktop ? -1.4 : 0;
+        startSphericalTransition(
+          [cx + 8.6 + offsetX, Math.max(4.5, cy + 3.2), cz + 8.6],
+          [cx + offsetX, cy, cz],
+          0.75,
+          -0.08
+        );
+      }
+    } else {
+      const cfg = CAMERA_PRESETS.orbit;
+      startSphericalTransition(cfg.pos, cfg.target, 0.75, -0.08);
+    }
+  }, [spotlightActive, nodes, isDesktop, startSphericalTransition]);
+
+  // J/K / click pool jump (~600ms spherical arc)
   useEffect(() => {
     if (!flyTarget) return;
     const key = flyTarget.join(",");
     if (key !== lastFlyKey.current) {
       lastFlyKey.current = key;
-      startPos.copy(camera.position);
-      if (controlsRef.current) startTarget.copy(controlsRef.current.target);
       const offsetX = isDesktop ? -1.4 : 0;
-      goalPos.set(
-        flyTarget[0] + 7.2 + offsetX,
-        Math.max(4.4, flyTarget[1] + 2.4),
-        flyTarget[2] + 7.2
+      startSphericalTransition(
+        [
+          flyTarget[0] + 7.2 + offsetX,
+          Math.max(4.2, flyTarget[1] + 2.3),
+          flyTarget[2] + 7.2,
+        ],
+        [flyTarget[0] + offsetX, Math.max(0.8, flyTarget[1] * 0.52), flyTarget[2]],
+        0.6,
+        -0.07
       );
-      goalTarget.set(
-        flyTarget[0] + offsetX,
-        Math.max(0.8, flyTarget[1] * 0.52),
-        flyTarget[2]
-      );
-      animState.current = { active: true, elapsed: 0, duration: 0.55 };
     }
-  }, [flyTarget, isDesktop, camera, controlsRef, startPos, startTarget, goalPos, goalTarget]);
+  }, [flyTarget, isDesktop, startSphericalTransition]);
 
-  useFrame((_, delta) => {
+    useFrame((state, delta) => {
+    const cam = state.camera;
+    const controls = controlsRef.current;
+    if (!controls) return;
+
+    // Smoothly interpolate FOV (36->32 desktop / 44->40 mobile in Spotlight)
+    const baseFov = isDesktop
+      ? LOOKDEV_CONFIG.desktopFovDeg
+      : LOOKDEV_CONFIG.mobileFovDeg;
+    const targetFov = spotlightActive ? baseFov - 4 : baseFov;
+    if (
+      cam instanceof THREE.PerspectiveCamera &&
+      Math.abs(currentFovRef.current - targetFov) > 0.01
+    ) {
+      currentFovRef.current +=
+        (targetFov - currentFovRef.current) * Math.min(1, delta * 6.5);
+      if (Math.abs(currentFovRef.current - targetFov) <= 0.01) {
+        currentFovRef.current = targetFov;
+      }
+      cam.fov = currentFovRef.current;
+      cam.updateProjectionMatrix();
+    }
+
     if (userDraggingRef.current) {
-      animState.current.active = false;
+      animRef.current.active = false;
       return;
     }
-    const anim = animState.current;
-    const controls = controlsRef.current;
-    if (!anim.active || !controls) return;
 
-    anim.elapsed += delta;
-    const t = Math.min(1, anim.elapsed / anim.duration);
-    const eased = cubicInOut(t);
+    const anim = animRef.current;
+    if (anim.active) {
+      anim.elapsed += delta;
+      const t = Math.min(1, anim.elapsed / anim.duration);
+      const eased = cubicOut(t);
 
-    camera.position.lerpVectors(startPos, goalPos, eased);
-    controls.target.lerpVectors(startTarget, goalTarget, eased);
-    controls.update();
+      const radius = anim.startRadius + (anim.goalRadius - anim.startRadius) * eased;
+      const phi =
+        anim.startPhi +
+        (anim.goalPhi - anim.startPhi) * eased +
+        Math.sin(t * Math.PI) * anim.liftRad;
+      const theta =
+        anim.startTheta + shortestAngleDelta(anim.startTheta, anim.goalTheta) * eased;
 
-    if (t >= 1) {
-      anim.active = false;
+      _startTarget.set(anim.startTarget[0], anim.startTarget[1], anim.startTarget[2]);
+      _goalTarget.set(anim.goalTarget[0], anim.goalTarget[1], anim.goalTarget[2]);
+      _curTarget.lerpVectors(_startTarget, _goalTarget, eased);
+
+      _curSph.set(radius, Math.max(0.15, Math.min(Math.PI * 0.44, phi)), theta);
+      _camOffset.setFromSpherical(_curSph);
+
+      cam.position.copy(_curTarget).add(_camOffset);
+      controls.target.copy(_curTarget);
+      controls.update();
+
+      if (t >= 1) {
+        anim.active = false;
+      }
+      return;
+    }
+
+    // Ultra-slow idle drift + subtle pointer micro-parallax after 3.0s idle in 1·ORBIT
+    const nowMs = typeof performance !== "undefined" ? performance.now() : 0;
+    const idleMs = nowMs - lastInteractionRef.current;
+    if (
+      preset === "orbit" &&
+      !tourActive &&
+      hoveredIdx === null &&
+      idleMs > 3000
+    ) {
+      _camOffset.copy(cam.position).sub(controls.target);
+      _curSph.setFromVector3(_camOffset);
+      _curSph.theta += delta * 0.035;
+      if (isDesktop) {
+        const px = pointerNormRef.current.x * 0.2;
+        const py = pointerNormRef.current.y * 0.14;
+        _curSph.theta += px * delta * 0.35;
+        _curSph.phi = Math.max(
+          0.22,
+          Math.min(LOOKDEV_CONFIG.maxPolarAngle, _curSph.phi + py * delta * 0.25)
+        );
+      }
+      _camOffset.setFromSpherical(_curSph);
+      cam.position.copy(controls.target).add(_camOffset);
+      controls.update();
     }
   });
 
@@ -1129,6 +1343,8 @@ export function SolanaTopologyCanvas({
   pools,
   selectedPoolId,
   spotlightActive = false,
+  tourActive = false,
+  onUserInterrupt,
   onSelectPool,
   cameraPreset,
   flyTarget,
@@ -1136,6 +1352,8 @@ export function SolanaTopologyCanvas({
   pools: ScoredSolanaPool[];
   selectedPoolId: string | null;
   spotlightActive?: boolean;
+  tourActive?: boolean;
+  onUserInterrupt?: () => void;
   onSelectPool: (pool: ScoredSolanaPool) => void;
   cameraPreset: CameraPreset;
   flyTarget: [number, number, number] | null;
@@ -1147,6 +1365,8 @@ export function SolanaTopologyCanvas({
   const controlsRef = useRef<OrbitControlsImpl | null>(null);
   const stageGroupRef = useRef<THREE.Group | null>(null);
   const userDraggingRef = useRef(false);
+  const lastInteractionRef = useRef<number>(0);
+  const pointerNormRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const pinRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const stemRefs = useRef<Record<string, HTMLSpanElement | null>>({});
 
@@ -1198,6 +1418,7 @@ export function SolanaTopologyCanvas({
   );
 
   useEffect(() => {
+    lastInteractionRef.current = performance.now();
     const updateSize = () => setIsDesktop(window.innerWidth >= 1024);
     updateSize();
     window.addEventListener("resize", updateSize);
@@ -1212,7 +1433,21 @@ export function SolanaTopologyCanvas({
     <CanvasErrorBoundary
       fallback={<WebGLFallbackTable pools={pools} onSelectPool={onSelectPool} />}
     >
-      <div className="relative h-full w-full">
+      <div
+        className="relative h-full w-full"
+        onPointerMove={(e) => {
+          lastInteractionRef.current = performance.now();
+          const rect = e.currentTarget.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {
+            pointerNormRef.current.x = ((e.clientX - rect.left) / rect.width - 0.5) * 2;
+            pointerNormRef.current.y = ((e.clientY - rect.top) / rect.height - 0.5) * 2;
+          }
+        }}
+        onWheel={() => {
+          lastInteractionRef.current = performance.now();
+          onUserInterrupt?.();
+        }}
+      >
         <Canvas
           dpr={[1, 2]}
           gl={{
@@ -1257,6 +1492,19 @@ export function SolanaTopologyCanvas({
               onSelectPool={onSelectPool}
             />
           </group>
+          <CameraRig
+            preset={cameraPreset}
+            flyTarget={flyTarget}
+            spotlightActive={spotlightActive}
+            tourActive={tourActive}
+            hoveredIdx={hoveredIdx}
+            nodes={nodes}
+            isDesktop={isDesktop}
+            controlsRef={controlsRef}
+            userDraggingRef={userDraggingRef}
+            lastInteractionRef={lastInteractionRef}
+            pointerNormRef={pointerNormRef}
+          />
           <CalloutProjector
             priorityNodes={priorityNodes}
             selectedPoolId={selectedPoolId}
@@ -1265,15 +1513,6 @@ export function SolanaTopologyCanvas({
             stageGroupRef={stageGroupRef}
             controlsRef={controlsRef}
             onPinUpdate={handlePinUpdate}
-          />
-
-          <CameraRig
-            preset={cameraPreset}
-            flyTarget={flyTarget}
-            nodes={nodes}
-            isDesktop={isDesktop}
-            controlsRef={controlsRef}
-            userDraggingRef={userDraggingRef}
           />
           <OrbitControls
             ref={controlsRef}
@@ -1284,9 +1523,12 @@ export function SolanaTopologyCanvas({
             maxPolarAngle={LOOKDEV_CONFIG.maxPolarAngle}
             onStart={() => {
               userDraggingRef.current = true;
+              lastInteractionRef.current = performance.now();
+              onUserInterrupt?.();
             }}
             onEnd={() => {
               userDraggingRef.current = false;
+              lastInteractionRef.current = performance.now();
             }}
           />
         </Canvas>

@@ -33,6 +33,7 @@ export function TopologyDashboard({ initialData }: { initialData: PoolsApiPayloa
   const [loading, setLoading] = useState<boolean>(false);
   const [filters, setFilters] = useState<PoolFilterState>(DEFAULT_POOL_FILTERS);
   const [spotlightActive, setSpotlightActive] = useState<boolean>(false);
+  const [tourActive, setTourActive] = useState<boolean>(false);
   const [selectedPool, setSelectedPool] = useState<ScoredSolanaPool | null>(
     initialData.pools[0] ?? null
   );
@@ -166,28 +167,94 @@ export function TopologyDashboard({ initialData }: { initialData: PoolsApiPayloa
     );
   }, []);
 
-  // Keyboard navigation: J/K or Left/Right step pools, 1/2/3 presets, Esc reset overview
+  // T-key Auto-Pilot Demo Tour (4.5s per step: Orbit -> Spotlight -> Trap #1 -> Trap #2 -> Top -> loop)
+  useEffect(() => {
+    if (!tourActive) return;
+    let step = 0;
+
+    const runStep = (idx: number) => {
+      const traps = [...filteredPools]
+        .filter((p) => p.divergenceSignal === "STEALTH_DISTRIBUTION")
+        .sort((a, b) => a.survivalScore - b.survivalScore);
+      const fallbackSorted = [...filteredPools].sort(
+        (a, b) => a.survivalScore - b.survivalScore
+      );
+      const trap1 = traps[0] ?? fallbackSorted[0];
+      const trap2 = traps[1] ?? fallbackSorted[1] ?? trap1;
+
+      if (idx === 0) {
+        setSpotlightActive(false);
+        setFlyTarget(null);
+        setCameraPreset("orbit");
+      } else if (idx === 1) {
+        setCameraPreset("orbit");
+        setFlyTarget(null);
+        setSpotlightActive(true);
+      } else if (idx === 2 && trap1) {
+        setSpotlightActive(true);
+        setSelectedPool(trap1);
+        setDrawerOpen(true);
+        const node = layoutNodes.find((n) => n.pool.id === trap1.id);
+        if (node) setFlyTarget(node.position);
+      } else if (idx === 3 && trap2) {
+        setSpotlightActive(true);
+        setSelectedPool(trap2);
+        setDrawerOpen(true);
+        const node = layoutNodes.find((n) => n.pool.id === trap2.id);
+        if (node) setFlyTarget(node.position);
+      } else if (idx === 4) {
+        setSpotlightActive(false);
+        setFlyTarget(null);
+        setCameraPreset("top");
+      }
+    };
+
+    runStep(0);
+    const id = window.setInterval(() => {
+      step = (step + 1) % 5;
+      runStep(step);
+    }, 4500);
+
+    return () => window.clearInterval(id);
+  }, [tourActive, filteredPools, layoutNodes]);
+
+  // Keyboard navigation: J/K or Left/Right step pools, 1/2/3 presets, T tour, Esc reset overview
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
         return;
       }
-      if (e.key === "1") {
+      if (e.key === "t" || e.key === "T") {
+        setTourActive((prev) => {
+          if (prev) {
+            setSpotlightActive(false);
+            setFlyTarget(null);
+            setCameraPreset("orbit");
+          }
+          return !prev;
+        });
+      } else if (e.key === "1") {
+        setTourActive(false);
         setFlyTarget(null);
         setCameraPreset("orbit");
       } else if (e.key === "2") {
+        setTourActive(false);
         setFlyTarget(null);
         setCameraPreset("core");
       } else if (e.key === "3") {
+        setTourActive(false);
         setFlyTarget(null);
         setCameraPreset("top");
       } else if (e.key === "Escape") {
+        setTourActive(false);
         setFlyTarget(null);
         setSpotlightActive(false);
         setCameraPreset("orbit");
       } else if (e.key === "j" || e.key === "J" || e.key === "ArrowRight") {
+        setTourActive(false);
         stepPool(1);
       } else if (e.key === "k" || e.key === "K" || e.key === "ArrowLeft") {
+        setTourActive(false);
         stepPool(-1);
       }
     };
@@ -208,7 +275,12 @@ export function TopologyDashboard({ initialData }: { initialData: PoolsApiPayloa
         pools={filteredPools}
         selectedPoolId={selectedPool?.id ?? null}
         spotlightActive={spotlightActive}
-        onSelectPool={handleSelectPool}
+        tourActive={tourActive}
+        onUserInterrupt={() => setTourActive(false)}
+        onSelectPool={(pool) => {
+          setTourActive(false);
+          handleSelectPool(pool);
+        }}
         cameraPreset={cameraPreset}
         flyTarget={flyTarget}
       />
@@ -290,6 +362,11 @@ export function TopologyDashboard({ initialData }: { initialData: PoolsApiPayloa
               </div>
 
               <div className="pointer-events-auto flex items-center gap-1 rounded-[2px] border border-[#1C2127] bg-[#0A0C0E]/92 p-0.5 font-mono text-[11px] backdrop-blur-sm">
+                {tourActive && (
+                  <span className="mr-0.5 rounded-[2px] border border-[#38E8B0]/40 bg-[#38E8B0]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#38E8B0]">
+                    TOUR
+                  </span>
+                )}
                 {(
                   [
                     ["orbit", "1·ORBIT"],
@@ -301,6 +378,7 @@ export function TopologyDashboard({ initialData }: { initialData: PoolsApiPayloa
                     key={key}
                     type="button"
                     onClick={() => {
+                      setTourActive(false);
                       setFlyTarget(null);
                       setCameraPreset(key);
                     }}
