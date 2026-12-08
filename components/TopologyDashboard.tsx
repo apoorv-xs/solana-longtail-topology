@@ -34,6 +34,7 @@ export function TopologyDashboard({ initialData }: { initialData: PoolsApiPayloa
   const [filters, setFilters] = useState<PoolFilterState>(DEFAULT_POOL_FILTERS);
   const [spotlightActive, setSpotlightActive] = useState<boolean>(false);
   const [tourActive, setTourActive] = useState<boolean>(false);
+  const [tourStep, setTourStep] = useState<number>(0);
   const [selectedPool, setSelectedPool] = useState<ScoredSolanaPool | null>(
     initialData.pools[0] ?? null
   );
@@ -167,12 +168,46 @@ export function TopologyDashboard({ initialData }: { initialData: PoolsApiPayloa
     );
   }, []);
 
-  // T-key Auto-Pilot Demo Tour (4.5s per step: Orbit -> Spotlight -> Trap #1 -> Trap #2 -> Top -> loop)
+  const TOUR_CAPTIONS = useMemo(
+    () => [
+      "1/5 · 20 live Solana pools mapped by TVL height, 24h volume width, and risk distance from core.",
+      "2/5 · Spotlight Mode isolates Stealth Distribution traps where bump bots mask whale exits.",
+      "3/5 · High buy-to-sell tx counts at tiny average clips contradict deep 24h price drawdowns.",
+      "4/5 · Every score fuses live CoinGecko Analyst pool telemetry, OHLCV drawdown, and clip heuristics.",
+      "5/5 · Overhead radar exposes DEX concentration and outer-rim rug clustering in one glance.",
+    ],
+    []
+  );
+
+  const exitTour = useCallback(() => {
+    setTourActive(false);
+    setTourStep(0);
+    setSpotlightActive(false);
+    setFlyTarget(null);
+    setCameraPreset("orbit");
+  }, []);
+
+  const toggleTour = useCallback(() => {
+    setTourActive((prev) => {
+      if (prev) {
+        setTourStep(0);
+        setSpotlightActive(false);
+        setFlyTarget(null);
+        setCameraPreset("orbit");
+        return false;
+      }
+      setTourStep(0);
+      return true;
+    });
+  }, []);
+
+  // 5-Step Guided Tour (5.0s per step, ends cleanly after Step 5)
   useEffect(() => {
     if (!tourActive) return;
     let step = 0;
 
     const runStep = (idx: number) => {
+      setTourStep(idx);
       const traps = [...filteredPools]
         .filter((p) => p.divergenceSignal === "STEALTH_DISTRIBUTION")
         .sort((a, b) => a.survivalScore - b.survivalScore);
@@ -211,12 +246,17 @@ export function TopologyDashboard({ initialData }: { initialData: PoolsApiPayloa
 
     runStep(0);
     const id = window.setInterval(() => {
-      step = (step + 1) % 5;
+      step += 1;
+      if (step >= 5) {
+        window.clearInterval(id);
+        exitTour();
+        return;
+      }
       runStep(step);
-    }, 4500);
+    }, 5000);
 
     return () => window.clearInterval(id);
-  }, [tourActive, filteredPools, layoutNodes]);
+  }, [tourActive, filteredPools, layoutNodes, exitTour]);
 
   // Keyboard navigation: J/K or Left/Right step pools, 1/2/3 presets, T tour, Esc reset overview
   useEffect(() => {
@@ -224,15 +264,8 @@ export function TopologyDashboard({ initialData }: { initialData: PoolsApiPayloa
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
         return;
       }
-      if (e.key === "t" || e.key === "T") {
-        setTourActive((prev) => {
-          if (prev) {
-            setSpotlightActive(false);
-            setFlyTarget(null);
-            setCameraPreset("orbit");
-          }
-          return !prev;
-        });
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "t") {
+        toggleTour();
       } else if (e.key === "1") {
         setTourActive(false);
         setFlyTarget(null);
@@ -246,10 +279,7 @@ export function TopologyDashboard({ initialData }: { initialData: PoolsApiPayloa
         setFlyTarget(null);
         setCameraPreset("top");
       } else if (e.key === "Escape") {
-        setTourActive(false);
-        setFlyTarget(null);
-        setSpotlightActive(false);
-        setCameraPreset("orbit");
+        exitTour();
       } else if (e.key === "j" || e.key === "J" || e.key === "ArrowRight") {
         setTourActive(false);
         stepPool(1);
@@ -260,7 +290,7 @@ export function TopologyDashboard({ initialData }: { initialData: PoolsApiPayloa
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [stepPool]);
+  }, [stepPool, toggleTour, exitTour]);
 
   const cameraPresetLabel =
     cameraPreset === "orbit"
@@ -276,6 +306,7 @@ export function TopologyDashboard({ initialData }: { initialData: PoolsApiPayloa
         selectedPoolId={selectedPool?.id ?? null}
         spotlightActive={spotlightActive}
         tourActive={tourActive}
+        tourStep={tourStep}
         onUserInterrupt={() => setTourActive(false)}
         onSelectPool={(pool) => {
           setTourActive(false);
@@ -308,6 +339,17 @@ export function TopologyDashboard({ initialData }: { initialData: PoolsApiPayloa
                   className="rounded-[2px] border border-[#1C2127] bg-[#050709] px-2 py-1 text-[#38E8B0]"
                 >
                   {cameraPresetLabel}
+                </button>
+                <button
+                  type="button"
+                  onClick={toggleTour}
+                  className={`rounded-[2px] border px-2 py-1 font-semibold ${
+                    tourActive
+                      ? "border-[#FF3B5C]/70 bg-[#FF3B5C]/15 text-[#FF3B5C]"
+                      : "border-[#1C2127] bg-[#050709] text-[#ECEFF4]"
+                  }`}
+                >
+                  {tourActive ? "STOP" : "TOUR"}
                 </button>
                 <button
                   type="button"
@@ -362,11 +404,6 @@ export function TopologyDashboard({ initialData }: { initialData: PoolsApiPayloa
               </div>
 
               <div className="pointer-events-auto flex items-center gap-1 rounded-[2px] border border-[#1C2127] bg-[#0A0C0E]/92 p-0.5 font-mono text-[11px] backdrop-blur-sm">
-                {tourActive && (
-                  <span className="mr-0.5 rounded-[2px] border border-[#38E8B0]/40 bg-[#38E8B0]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#38E8B0]">
-                    TOUR
-                  </span>
-                )}
                 {(
                   [
                     ["orbit", "1·ORBIT"],
@@ -391,6 +428,18 @@ export function TopologyDashboard({ initialData }: { initialData: PoolsApiPayloa
                     {label}
                   </button>
                 ))}
+                <span className="h-4 w-px bg-[#1C2127]" />
+                <button
+                  type="button"
+                  onClick={toggleTour}
+                  className={`rounded-[2px] border px-2 py-1 font-semibold transition ${
+                    tourActive
+                      ? "border-[#FF3B5C]/70 bg-[#FF3B5C]/15 text-[#FF3B5C]"
+                      : "border-[#38E8B0]/35 bg-[#38E8B0]/10 text-[#38E8B0] hover:bg-[#38E8B0]/20"
+                  }`}
+                >
+                  {tourActive ? "STOP TOUR" : "TOUR"}
+                </button>
               </div>
             </div>
 
@@ -633,6 +682,27 @@ export function TopologyDashboard({ initialData }: { initialData: PoolsApiPayloa
                   {label}
                 </button>
               ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 1-Line Swiss-Terminal Tour Caption Pill (only visible while tour is active) */}
+      {tourActive && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="pointer-events-none fixed inset-x-0 bottom-[184px] z-20 flex justify-center px-3 sm:bottom-20"
+        >
+          <div className="w-full max-w-xl overflow-hidden rounded-[2px] border border-[#1C2127] bg-[#080b10]/88 shadow-2xl backdrop-blur-sm">
+            <div className="px-3 py-1.5 font-mono text-[12px] text-[#ECEFF4]">
+              {TOUR_CAPTIONS[tourStep] ?? TOUR_CAPTIONS[0]}
+            </div>
+            <div className="h-0.5 w-full bg-[#1C2127]">
+              <div
+                className="h-full bg-[#38E8B0] transition-all duration-300"
+                style={{ width: `${((tourStep + 1) / 5) * 100}%` }}
+              />
             </div>
           </div>
         </div>

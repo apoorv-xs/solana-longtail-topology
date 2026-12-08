@@ -365,6 +365,7 @@ function CameraRig({
   flyTarget,
   spotlightActive,
   tourActive,
+  tourStep,
   hoveredIdx,
   nodes,
   isDesktop,
@@ -377,6 +378,7 @@ function CameraRig({
   flyTarget: [number, number, number] | null;
   spotlightActive: boolean;
   tourActive: boolean;
+  tourStep: number;
   hoveredIdx: number | null;
   nodes: PoolTopologyNode[];
   isDesktop: boolean;
@@ -512,6 +514,42 @@ function CameraRig({
       goalTarget: pose.target,
     };
   }, [nodes, isDesktop, size.width, size.height, camera, controlsRef]);
+
+  // Tour Step 1: instant t=0.0s +40 deg orbital sweep across 1·ORBIT over 4.8s
+  const lastTourStep1 = useRef<boolean>(false);
+  useEffect(() => {
+    const isStep1 = tourActive && tourStep === 0;
+    if (isStep1 && !lastTourStep1.current) {
+      const baseFov = isDesktop
+        ? LOOKDEV_CONFIG.desktopFovDeg
+        : LOOKDEV_CONFIG.mobileFovDeg;
+      const aspect = size.width / Math.max(1, size.height);
+      const pose = computeBoundingCameraPose(nodes, baseFov, aspect, isDesktop);
+      _goalTarget.set(pose.target[0], pose.target[1], pose.target[2]);
+      _camOffset.set(pose.pos[0], pose.pos[1], pose.pos[2]).sub(_goalTarget);
+      _goalSph.setFromVector3(_camOffset);
+
+      const curTgt = controlsRef.current ? controlsRef.current.target : _goalTarget;
+      _camOffset.copy(camera.position).sub(curTgt);
+      _startSph.setFromVector3(_camOffset);
+
+      animRef.current = {
+        active: true,
+        elapsed: 0,
+        duration: 4.8,
+        liftRad: -0.04,
+        startRadius: Math.max(2, _startSph.radius),
+        startPhi: _startSph.phi,
+        startTheta: _startSph.theta,
+        goalRadius: Math.max(2, _goalSph.radius),
+        goalPhi: _goalSph.phi,
+        goalTheta: _goalSph.theta + (40 * Math.PI) / 180,
+        startTarget: [curTgt.x, curTgt.y, curTgt.z],
+        goalTarget: pose.target,
+      };
+    }
+    lastTourStep1.current = isStep1;
+  }, [tourActive, tourStep, nodes, isDesktop, size.width, size.height, camera, controlsRef]);
 
   // Preset transitions (~750ms spherical arc)
   useEffect(() => {
@@ -1344,6 +1382,7 @@ export function SolanaTopologyCanvas({
   selectedPoolId,
   spotlightActive = false,
   tourActive = false,
+  tourStep = -1,
   onUserInterrupt,
   onSelectPool,
   cameraPreset,
@@ -1353,6 +1392,7 @@ export function SolanaTopologyCanvas({
   selectedPoolId: string | null;
   spotlightActive?: boolean;
   tourActive?: boolean;
+  tourStep?: number;
   onUserInterrupt?: () => void;
   onSelectPool: (pool: ScoredSolanaPool) => void;
   cameraPreset: CameraPreset;
@@ -1497,6 +1537,7 @@ export function SolanaTopologyCanvas({
             flyTarget={flyTarget}
             spotlightActive={spotlightActive}
             tourActive={tourActive}
+            tourStep={tourStep}
             hoveredIdx={hoveredIdx}
             nodes={nodes}
             isDesktop={isDesktop}
