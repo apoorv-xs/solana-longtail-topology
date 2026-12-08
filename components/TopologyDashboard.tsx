@@ -576,6 +576,26 @@ export function TopologyDashboard({ initialData }: { initialData: PoolsApiPayloa
                 </button>
               ))}
             </div>
+
+            {tourActive && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="pointer-events-none mt-1 flex justify-center self-center"
+              >
+                <div className="w-full max-w-2xl overflow-hidden rounded-[2px] border border-[#1C2127] bg-[#080b10]/88 shadow-2xl backdrop-blur-sm">
+                  <div className="px-3 py-1.5 font-mono text-[12px] text-[#ECEFF4]">
+                    {TOUR_CAPTIONS[tourStep] ?? TOUR_CAPTIONS[0]}
+                  </div>
+                  <div className="h-0.5 w-full bg-[#1C2127]">
+                    <div
+                      className="h-full bg-[#38E8B0] transition-all duration-300"
+                      style={{ width: `${((tourStep + 1) / 5) * 100}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
           </>
         )}
       </header>
@@ -687,12 +707,12 @@ export function TopologyDashboard({ initialData }: { initialData: PoolsApiPayloa
         </div>
       )}
 
-      {/* 1-Line Swiss-Terminal Tour Caption Pill (only visible while tour is active) */}
-      {tourActive && (
+      {/* Mobile-only 1-Line Swiss-Terminal Tour Caption Pill */}
+      {isMobile && tourActive && (
         <div
           role="status"
           aria-live="polite"
-          className="pointer-events-none fixed inset-x-0 bottom-[184px] z-20 flex justify-center px-3 sm:top-[146px] sm:bottom-auto"
+          className="pointer-events-none fixed inset-x-0 bottom-[184px] z-20 flex justify-center px-3"
         >
           <div className="w-full max-w-xl overflow-hidden rounded-[2px] border border-[#1C2127] bg-[#080b10]/88 shadow-2xl backdrop-blur-sm">
             <div className="px-3 py-1.5 font-mono text-[12px] text-[#ECEFF4]">
