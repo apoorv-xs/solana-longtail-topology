@@ -692,7 +692,7 @@ export function TopologyDashboard({ initialData }: { initialData: PoolsApiPayloa
         <div
           role="status"
           aria-live="polite"
-          className="pointer-events-none fixed inset-x-0 bottom-[184px] z-20 flex justify-center px-3 sm:bottom-20"
+          className="pointer-events-none fixed inset-x-0 bottom-[184px] z-20 flex justify-center px-3 sm:top-[146px] sm:bottom-auto"
         >
           <div className="w-full max-w-xl overflow-hidden rounded-[2px] border border-[#1C2127] bg-[#080b10]/88 shadow-2xl backdrop-blur-sm">
             <div className="px-3 py-1.5 font-mono text-[12px] text-[#ECEFF4]">
